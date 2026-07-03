@@ -21,38 +21,74 @@ export interface Queryable {
  */
 export let pool: any = null;
 
-/** Connect to Postgres if DATABASE_URL works; otherwise fall back to in-memory. */
+/** Which engine is live: reported by /api/health so a production instance
+ *  silently missing its real database can be detected from the outside. */
+export let dbMode: "postgres" | "memory" = "memory";
+
+/**
+ * Connect to Postgres. Behaviour depends on where DATABASE_URL points:
+ *
+ * - REMOTE url (production): retry with backoff (serverless Postgres like Neon
+ *   can be waking from suspend at boot), and if it is STILL unreachable, exit
+ *   the process instead of falling back to memory. Silently downgrading a
+ *   billing-enabled production server to a throwaway in-memory DB loses
+ *   accounts and PAYMENTS: students would see "incorrect email or password"
+ *   on real accounts, and anything they buy would vanish on restart. Crashing
+ *   keeps the failure visible and lets the platform restart us until the
+ *   database is back.
+ * - LOCAL url or unset (development): single attempt, then the zero-setup
+ *   in-memory fallback, same as always.
+ */
 export async function initDb(): Promise<void> {
   const url = process.env.DATABASE_URL;
   if (url) {
     const isLocal = /localhost|127\.0\.0\.1/.test(url);
-    const candidate = new Pool({
-      connectionString: url,
-      ssl: process.env.PGSSL === "false" || isLocal ? false : { rejectUnauthorized: false },
-    });
-    try {
-      await candidate.query("SELECT 1");
-      pool = candidate;
-      await initSchema(pool);
-      console.log("[DB] Connected to PostgreSQL.");
-      return;
-    } catch (e: any) {
-      console.warn(`[DB] Could not reach Postgres (${e.message}). Falling back to in-memory dev DB.`);
+    const attempts = isLocal ? 1 : Math.max(1, Number(process.env.DB_CONNECT_ATTEMPTS) || 6);
+    const connectTimeoutMs = Math.max(1_000, Number(process.env.DB_CONNECT_TIMEOUT_MS) || 15_000);
+
+    for (let attempt = 1; attempt <= attempts; attempt++) {
+      const candidate = new Pool({
+        connectionString: url,
+        ssl: process.env.PGSSL === "false" || isLocal ? false : { rejectUnauthorized: false },
+        connectionTimeoutMillis: connectTimeoutMs,
+      });
       try {
-        await candidate.end();
-      } catch {
-        /* ignore */
+        await candidate.query("SELECT 1");
+        pool = candidate;
+        await initSchema(pool);
+        dbMode = "postgres";
+        console.log("[DB] Connected to PostgreSQL.");
+        return;
+      } catch (e: any) {
+        try {
+          await candidate.end();
+        } catch {
+          /* ignore */
+        }
+        console.warn(`[DB] Postgres attempt ${attempt}/${attempts} failed: ${e.message}`);
+        if (attempt < attempts) await new Promise((r) => setTimeout(r, attempt * 5_000));
       }
     }
+
+    if (!isLocal) {
+      console.error(
+        "[DB] FATAL: DATABASE_URL is set but the database is unreachable after all retries. " +
+          "REFUSING to start on the in-memory fallback: existing accounts would look deleted and new accounts and payments would be lost. " +
+          "Fix DATABASE_URL (or wake/restore the database) and redeploy."
+      );
+      process.exit(1);
+    }
+    console.warn(`[DB] Could not reach local Postgres. Falling back to in-memory dev DB.`);
   } else {
     console.warn("[DB] DATABASE_URL not set.");
   }
 
-  // Zero-setup in-memory fallback (data resets on restart).
+  // Zero-setup in-memory fallback (data resets on restart). DEV ONLY.
   const { newDb } = await import("pg-mem");
   const PgMemPool = newDb().adapters.createPg().Pool;
   pool = new PgMemPool();
   await initSchema(pool);
+  dbMode = "memory";
   console.warn("[DB] ⚠ Using IN-MEMORY database: data resets on restart. Set a real DATABASE_URL to persist.");
 }
 
