@@ -914,6 +914,36 @@ aiRouter.post("/chat/verify", requireAuth, async (req: Request, res: Response) =
   }
 });
 
+/**
+ * Wrap raw PCM samples in a RIFF/WAV container. Gemini TTS returns HEADERLESS
+ * 16-bit mono PCM (mimeType like "audio/L16;codec=pcm;rate=24000"); browsers
+ * refuse to play that when labelled audio/wav, which silenced the Listen
+ * button entirely (the 2026-07-03 "no voice output" bug). 44-byte header +
+ * samples = a real WAV every <audio> element plays.
+ */
+function pcmToWav(pcm: Buffer, sampleRate: number, channels = 1, bitsPerSample = 16): Buffer {
+  const byteRate = (sampleRate * channels * bitsPerSample) / 8;
+  const blockAlign = (channels * bitsPerSample) / 8;
+  const header = Buffer.alloc(44);
+  header.write("RIFF", 0);
+  header.writeUInt32LE(36 + pcm.length, 4);
+  header.write("WAVE", 8);
+  header.write("fmt ", 12);
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(1, 20); // PCM
+  header.writeUInt16LE(channels, 22);
+  header.writeUInt32LE(sampleRate, 24);
+  header.writeUInt32LE(byteRate, 28);
+  header.writeUInt16LE(blockAlign, 32);
+  header.writeUInt16LE(bitsPerSample, 34);
+  header.write("data", 36);
+  header.writeUInt32LE(pcm.length, 40);
+  return Buffer.concat([header, pcm]);
+}
+
+// Primary + fallback TTS models (both confirmed on the live model list).
+const TTS_MODELS = ["gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"];
+
 aiRouter.post("/tts", requireAuth, async (req: Request, res: Response) => {
   try {
     const { text, voice } = req.body;
@@ -921,18 +951,36 @@ aiRouter.post("/tts", requireAuth, async (req: Request, res: Response) => {
     if (!rateLimit(`${uid}:tts`, 30)) return res.status(429).json({ error: "Too many audio requests right now. Please wait a moment." });
     if (!apiKey) return res.status(500).json({ error: "GEMINI_API_KEY is missing." });
 
-    const response = await ai.models.generateContent({
-      model: "gemini-3.1-flash-tts-preview",
-      contents: [{ parts: [{ text: `Say clearly and warmly: ${text}` }] }],
-      config: {
-        responseModalities: [Modality.AUDIO],
-        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice || "Kore" } } },
-      },
-    });
+    let lastErr: any = null;
+    for (const model of TTS_MODELS) {
+      try {
+        const t0 = Date.now();
+        const response = await ai.models.generateContent({
+          model,
+          contents: [{ parts: [{ text: `Say clearly and warmly: ${text}` }] }],
+          config: {
+            responseModalities: [Modality.AUDIO],
+            speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice || "Kore" } } },
+          },
+        });
+        const part = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+        if (!part?.data) throw new Error("No audio stream returned.");
 
-    const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-    if (base64Audio) res.json({ audio: base64Audio });
-    else res.status(404).json({ error: "No audio stream returned from Gemini TTS model." });
+        // Raw PCM (the usual case) gets a WAV header; already-container audio
+        // passes through untouched.
+        const raw = Buffer.from(part.data, "base64");
+        const mime = part.mimeType || "";
+        const isWav = raw.slice(0, 4).toString("ascii") === "RIFF" || /wav/i.test(mime);
+        const rate = Number(/rate=(\d+)/.exec(mime)?.[1]) || 24_000;
+        const wav = isWav ? raw : pcmToWav(raw, rate);
+        console.log(`[GEMINI_TTS] end - ${secs(t0)} (model=${model}, ${isWav ? "container passthrough" : `wrapped pcm@${rate}Hz`}, ${Math.round(wav.length / 1024)}KB)`);
+        return res.json({ audio: wav.toString("base64") });
+      } catch (e: any) {
+        lastErr = e;
+        console.warn(`[GEMINI_TTS] ${model} failed: ${e?.message}`);
+      }
+    }
+    res.status(502).json({ error: lastErr?.message || "TTS generation failed." });
   } catch (error: any) {
     console.error("TTS API error:", error);
     res.status(500).json({ error: error.message || "TTS generation failed." });

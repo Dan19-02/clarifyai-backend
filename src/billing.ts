@@ -18,9 +18,11 @@ import { Router } from "express";
 import type { Request, Response } from "express";
 import crypto from "crypto";
 import { requireAuth } from "./auth.js";
+import { rateLimit } from "./ai.js";
 import {
   pool,
   getUserById,
+  getUserByEmail,
   createPayment,
   getPaymentByOrderId,
   markPaymentPaid,
@@ -238,6 +240,42 @@ billingRouter.post("/billing/verify", requireAuth, async (req: Request, res: Res
   } catch (err: any) {
     console.error("Verify payment error:", err);
     res.status(500).json({ error: `Something went wrong confirming your payment. If money was deducted, write to ${SUPPORT_EMAIL} and we will set it right.` });
+  }
+});
+
+// --- Admin / support grant: comp a pass without a payment ---
+// For internal testing and support (a refund gone wrong, a goodwill pass).
+// Inert unless ADMIN_GRANT_TOKEN is set in the environment; the caller must
+// present that exact token in the x-admin-token header. Never exposed to the
+// app UI; it is a curl-only tool for the operator.
+const ADMIN_GRANT_TOKEN = process.env.ADMIN_GRANT_TOKEN || "";
+
+billingRouter.post("/billing/admin/grant", async (req: Request, res: Response) => {
+  try {
+    if (!ADMIN_GRANT_TOKEN) return res.status(503).json({ error: "Admin grants are not enabled." });
+    if (!rateLimit(`admin-grant:${req.ip}`, 10)) return res.status(429).json({ error: "Too many attempts." });
+    const given = Buffer.from(String(req.headers["x-admin-token"] || ""));
+    const expected = Buffer.from(ADMIN_GRANT_TOKEN);
+    if (given.length !== expected.length || !crypto.timingSafeEqual(given, expected)) {
+      return res.status(401).json({ error: "Not allowed." });
+    }
+
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const planId = String(req.body?.plan || "");
+    const days = Math.min(3650, Math.max(1, Number(req.body?.days) || PASS_DAYS));
+    if (!PLAN_BY_ID[planId]) return res.status(400).json({ error: "Unknown plan. Use starter, regular, or unlimited." });
+    const row = await getUserByEmail(pool, email);
+    if (!row) return res.status(404).json({ error: "No account with that email. Sign it up first." });
+
+    // Chain onto any active pass (never destroy paid days), same as a purchase.
+    const start = renewalDecision(row).startsAtMs;
+    await activatePlan(pool, row.id, planId, new Date(start).toISOString(), new Date(start + days * 24 * 60 * 60 * 1000).toISOString());
+    const fresh = await getUserById(pool, row.id);
+    console.log(`[Billing] ADMIN GRANT: ${planId} for ${days} days to ${email}.`);
+    res.json({ ok: true, subscription: await getEntitlement(pool, fresh) });
+  } catch (err) {
+    console.error("Admin grant error:", err);
+    res.status(500).json({ error: "Grant failed." });
   }
 });
 
