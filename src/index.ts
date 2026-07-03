@@ -7,6 +7,7 @@ import http from "http";
 import { initDb } from "./db.js";
 import { authRouter } from "./auth.js";
 import { aiRouter, attachLiveWebSocket } from "./ai.js";
+import { billingRouter, razorpayWebhookHandler } from "./billing.js";
 import { ingestKnowledge } from "./knowledge.js";
 
 const app = express();
@@ -28,11 +29,16 @@ app.use(
         },
   })
 );
+// Razorpay webhook needs the raw bytes to verify its signature, so it is
+// registered with a raw body parser BEFORE express.json() consumes the body.
+app.post("/api/billing/webhook", express.raw({ type: "*/*" }), razorpayWebhookHandler);
+
 app.use(express.json({ limit: "50mb" }));
 app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 
 app.get("/api/health", (_req, res) => res.json({ ok: true }));
 app.use("/api", authRouter);
+app.use("/api", billingRouter);
 app.use("/api", aiRouter);
 
 const PORT = Number(process.env.PORT) || 4000;

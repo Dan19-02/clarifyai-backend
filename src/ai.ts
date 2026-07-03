@@ -10,6 +10,7 @@ import crypto from "crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { Modality } from "@google/genai";
 import { requireAuth, userIdFromToken } from "./auth.js";
+import { meterNewQuestionByUserId, paywallMessage } from "./subscription.js";
 import {
   pool,
   cacheGetByKey,
@@ -453,6 +454,24 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
     );
     const logTotal = (path: string) => console.log(`[CHAT] total - ${secs(chatT0)} (${path})`);
 
+    // ---- Plan gate ----
+    // A NEW question (first in a thread, not a deep dive) costs one credit;
+    // follow-ups, re-explains, and deep dives pass free. A cached hit still
+    // counts, because the student did ask a fresh question and got an answer.
+    const isNewQuestion =
+      (!Array.isArray(history) || history.length === 0) && !deep && (Boolean((message || "").trim()) || hasImages);
+    if (isNewQuestion) {
+      const meter = await meterNewQuestionByUserId(pool, uid, message || "");
+      if (!meter.ok) {
+        logTotal(`blocked (${meter.reason})`);
+        return res.status(402).json({
+          error: paywallMessage(meter.entitlement, meter.reason!),
+          code: "payment_required",
+          subscription: meter.entitlement,
+        });
+      }
+    }
+
     // Serve a cache hit honestly under Deep-check: a hit that never went
     // through the examiner pass is verified NOW (and the entry upgraded), so
     // Deep-check ON can never silently return an unexamined answer.
@@ -715,6 +734,18 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
     if (!rateLimit(`${uid}:chat`, 30)) {
       send({ type: "error", error: "You're sending messages very fast. Take a breath and try again in a moment. 🌱" });
       return res.end();
+    }
+
+    // Plan gate (same rule as /chat): a new question costs one credit. Only
+    // reached for streamable text; images/search already fell back to /chat above.
+    const isNewQuestion = (!Array.isArray(history) || history.length === 0) && !deep && Boolean((message || "").trim());
+    if (isNewQuestion) {
+      const meter = await meterNewQuestionByUserId(pool, uid, message || "");
+      if (!meter.ok) {
+        send({ type: "paywall", error: paywallMessage(meter.entitlement, meter.reason!), subscription: meter.entitlement });
+        console.log(`[CHAT_STREAM] total - ${secs(chatT0)} (blocked ${meter.reason})`);
+        return res.end();
+      }
     }
 
     const isQuant = effectiveMode === "thinking";

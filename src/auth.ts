@@ -18,6 +18,7 @@ import {
   updateUser,
   getMessages,
   addMessage,
+  deleteMessage,
   listConversations,
   createConversation,
   renameConversation,
@@ -27,6 +28,12 @@ import {
   rowToUser,
   DEFAULT_CHAPTERS,
 } from "./db.js";
+import { getEntitlement } from "./subscription.js";
+
+/** The account payload sent to the client: profile + chapters + live plan/usage. */
+async function accountPayload(row: any) {
+  return { ...rowToUser(row), subscription: await getEntitlement(pool, row) };
+}
 
 // Compact unique id for new conversations (no external deps needed).
 function newId(prefix = "conv"): string {
@@ -109,7 +116,7 @@ authRouter.post("/auth/signup", async (req: Request, res: Response) => {
     });
 
     const token = signToken(row.id, row.email);
-    res.status(201).json({ token, user: rowToUser(row) });
+    res.status(201).json({ token, user: await accountPayload(row) });
   } catch (err: any) {
     // Unique-violation safety net (race with the existence check).
     if (err?.code === "23505") {
@@ -132,7 +139,7 @@ authRouter.post("/auth/login", async (req: Request, res: Response) => {
       return res.status(401).json({ error: "Incorrect email or password." });
     }
     const token = signToken(row.id, row.email);
-    res.json({ token, user: rowToUser(row) });
+    res.json({ token, user: await accountPayload(row) });
   } catch (err) {
     console.error("Login error:", err);
     res.status(500).json({ error: "Could not sign you in. Please try again." });
@@ -143,7 +150,7 @@ authRouter.post("/auth/login", async (req: Request, res: Response) => {
 authRouter.get("/me", requireAuth, async (req: Request, res: Response) => {
   const row = await getUserById(pool, (req as any).userId);
   if (!row) return res.status(404).json({ error: "User not found." });
-  res.json({ user: rowToUser(row) });
+  res.json({ user: await accountPayload(row) });
 });
 
 // --- Update profile + study log ---
@@ -161,7 +168,7 @@ authRouter.put("/me", requireAuth, async (req: Request, res: Response) => {
       chapters: Array.isArray(b.chapters) ? b.chapters : [],
     });
     if (!row) return res.status(404).json({ error: "User not found." });
-    res.json({ user: rowToUser(row) });
+    res.json({ user: await accountPayload(row) });
   } catch (err) {
     console.error("Profile update error:", err);
     res.status(500).json({ error: "Could not save your changes." });
@@ -242,5 +249,21 @@ authRouter.post("/conversations/:id/messages", requireAuth, async (req: Request,
   } catch (err) {
     console.error("Add message error:", err);
     res.status(500).json({ error: "Could not save message." });
+  }
+});
+
+// Remove a single message. Used to unwind the optimistically saved question
+// when the paywall blocks it, so no orphan bubble lingers in the study log.
+authRouter.delete("/conversations/:id/messages/:messageId", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const uid = (req as any).userId;
+    if (!(await conversationOwnedBy(pool, uid, String(req.params.id)))) {
+      return res.status(404).json({ error: "Conversation not found." });
+    }
+    await deleteMessage(pool, uid, String(req.params.id), String(req.params.messageId));
+    res.json({ ok: true });
+  } catch (err) {
+    console.error("Delete message error:", err);
+    res.status(500).json({ error: "Could not remove the message." });
   }
 });

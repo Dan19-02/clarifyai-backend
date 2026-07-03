@@ -80,6 +80,37 @@ CREATE TABLE IF NOT EXISTS users (
   exam_goals TEXT NOT NULL DEFAULT '',
   confidence_level INTEGER NOT NULL DEFAULT 3,
   chapters JSONB NOT NULL DEFAULT '[]'::jsonb,
+  -- Billing: every account starts on a 'trial' plan; a paid one-time pass sets
+  -- plan to starter/regular/unlimited and stamps plan_started_at/plan_expires_at.
+  plan TEXT NOT NULL DEFAULT 'trial',
+  trial_ends_at TIMESTAMPTZ,
+  plan_started_at TIMESTAMPTZ,
+  plan_expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Per-question usage counters. period_key is 'd:YYYY-MM-DD' for the daily trial
+-- quota (reset midnight IST) or 'p:<pass-start-ms>' for a paid monthly pass, so
+-- a fresh pass gets a fresh counter automatically.
+CREATE TABLE IF NOT EXISTS usage_counters (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  period_key TEXT NOT NULL,
+  count INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (user_id, period_key)
+);
+
+-- Razorpay payments (one-time monthly pass). One row per created order; status
+-- moves created -> paid once the signature (or webhook) confirms capture.
+CREATE TABLE IF NOT EXISTS payments (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  plan TEXT NOT NULL,
+  order_id TEXT UNIQUE NOT NULL,
+  payment_id TEXT,
+  amount INTEGER NOT NULL,
+  currency TEXT NOT NULL DEFAULT 'INR',
+  status TEXT NOT NULL DEFAULT 'created',
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -140,6 +171,13 @@ export async function initSchema(q: Queryable = pool): Promise<void> {
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS conversation_id TEXT`,
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachments JSONB NOT NULL DEFAULT '[]'::jsonb`,
     `ALTER TABLE explanation_cache ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT NULL DEFAULT FALSE`,
+    // Billing columns for accounts created before subscriptions shipped.
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS plan TEXT NOT NULL DEFAULT 'trial'`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_ends_at TIMESTAMPTZ`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_started_at TIMESTAMPTZ`,
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_expires_at TIMESTAMPTZ`,
+    // Give any pre-existing account a trial dated from when it was created.
+    `UPDATE users SET trial_ends_at = created_at + interval '7 days' WHERE trial_ends_at IS NULL`,
   ]) {
     try {
       await q.query(sql);
@@ -180,10 +218,15 @@ export interface NewUser {
   chapters: any[];
 }
 
+// Every new account gets one free week from the moment they join. Kept in sync
+// with subscription.ts TRIAL_DAYS (duplicated here to avoid an import cycle).
+const SIGNUP_TRIAL_DAYS = 7;
+
 export async function createUser(q: Queryable, u: NewUser) {
+  const trialEndsAt = new Date(Date.now() + SIGNUP_TRIAL_DAYS * 24 * 60 * 60 * 1000).toISOString();
   const { rows } = await q.query(
-    `INSERT INTO users (email, password_hash, name, board, grade, language, preferred_analogy, exam_goals, confidence_level, chapters)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)
+    `INSERT INTO users (email, password_hash, name, board, grade, language, preferred_analogy, exam_goals, confidence_level, chapters, plan, trial_ends_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'trial',$11)
      RETURNING *`,
     [
       u.email.toLowerCase(),
@@ -196,6 +239,7 @@ export async function createUser(q: Queryable, u: NewUser) {
       u.examGoals,
       u.confidenceLevel,
       JSON.stringify(u.chapters),
+      trialEndsAt,
     ]
   );
   return rows[0];
@@ -244,6 +288,137 @@ export async function updateUser(q: Queryable, id: number, p: ProfileUpdate) {
   return rows[0] || null;
 }
 
+// ---- Usage metering (one credit per new question) ----
+
+/** How many questions this user has used in the given period. */
+export async function getUsage(q: Queryable, userId: number, periodKey: string): Promise<number> {
+  const { rows } = await q.query(`SELECT count FROM usage_counters WHERE user_id = $1 AND period_key = $2`, [userId, periodKey]);
+  return Number(rows[0]?.count || 0);
+}
+
+/**
+ * Atomically charge one question against the period counter, never past the
+ * limit. Returns the new count, or null when the limit is already reached.
+ * The limit lives INSIDE the UPDATE's WHERE clause so two concurrent requests
+ * can never both slip past a read-then-increment gap.
+ */
+export async function chargeUsage(
+  q: Queryable,
+  userId: number,
+  periodKey: string,
+  limit: number | null
+): Promise<number | null> {
+  // Make sure the period row exists (at 0), then charge with ONE conditional
+  // UPDATE. Only the UPDATE mutates the count, so the limit check and the
+  // increment are a single atomic statement on the real database. (Two steps
+  // on purpose: pg-mem returns the EXISTING row for `ON CONFLICT DO NOTHING
+  // RETURNING`, unlike real Postgres, so an upsert's result is ambiguous.)
+  await q.query(
+    `INSERT INTO usage_counters (user_id, period_key, count) VALUES ($1, $2, 0)
+     ON CONFLICT (user_id, period_key) DO NOTHING`,
+    [userId, periodKey]
+  );
+  const upd =
+    limit == null
+      ? await q.query(`UPDATE usage_counters SET count = count + 1 WHERE user_id = $1 AND period_key = $2 RETURNING count`, [userId, periodKey])
+      : await q.query(
+          `UPDATE usage_counters SET count = count + 1 WHERE user_id = $1 AND period_key = $2 AND count < $3 RETURNING count`,
+          [userId, periodKey, limit]
+        );
+  return upd.rows[0] ? Number(upd.rows[0].count) : null;
+}
+
+/**
+ * Run several statements as one transaction on a dedicated connection.
+ * Used where partial completion would strand money (mark-paid + activate-plan
+ * must land together). NOTE: the in-memory pg-mem dev fallback accepts but
+ * IGNORES BEGIN/ROLLBACK, so callers that need dev-grade safety too should
+ * pair this with an idempotent repair path (see billing.ts grantPass).
+ */
+export async function withTransaction<T>(fn: (tx: Queryable) => Promise<T>, p: any = pool): Promise<T> {
+  if (p && typeof p.connect === "function") {
+    const client = await p.connect();
+    try {
+      await client.query("BEGIN");
+      const result = await fn(client);
+      await client.query("COMMIT");
+      return result;
+    } catch (e) {
+      try {
+        await client.query("ROLLBACK");
+      } catch {
+        /* connection died mid-transaction: the server rolls back on its own */
+      }
+      throw e;
+    } finally {
+      client.release?.();
+    }
+  }
+  return fn(p);
+}
+
+// ---- Payments + plan activation (Razorpay one-time pass) ----
+
+export interface NewPayment {
+  userId: number;
+  plan: string;
+  orderId: string;
+  amount: number;
+  currency: string;
+}
+
+export async function createPayment(q: Queryable, p: NewPayment): Promise<void> {
+  await q.query(
+    `INSERT INTO payments (user_id, plan, order_id, amount, currency, status)
+     VALUES ($1,$2,$3,$4,$5,'created')`,
+    [p.userId, p.plan, p.orderId, p.amount, p.currency]
+  );
+}
+
+export async function getPaymentByOrderId(q: Queryable, orderId: string) {
+  const { rows } = await q.query(`SELECT * FROM payments WHERE order_id = $1`, [orderId]);
+  return rows[0] || null;
+}
+
+/**
+ * Mark a payment paid. Returns the row ONLY on the first transition (status was
+ * not already 'paid'), so callers activate the plan exactly once even if both
+ * the client verify and the webhook fire for the same order.
+ */
+export async function markPaymentPaid(q: Queryable, orderId: string, paymentId: string) {
+  const { rows } = await q.query(
+    `UPDATE payments SET status = 'paid', payment_id = $2, updated_at = now()
+     WHERE order_id = $1 AND status <> 'paid'
+     RETURNING *`,
+    [orderId, paymentId]
+  );
+  return rows[0] || null;
+}
+
+/**
+ * Put the user on a paid plan for a fixed window (a 30-day one-time pass).
+ * Buying a plan also ENDS the free trial permanently (clamped to the purchase
+ * moment, never extended): once a student pays, the plan is their only quota,
+ * and an expired pass never falls back onto leftover trial days.
+ */
+export async function activatePlan(
+  q: Queryable,
+  userId: number,
+  plan: string,
+  startedAtIso: string,
+  expiresAtIso: string
+) {
+  const { rows } = await q.query(
+    `UPDATE users SET plan = $2, plan_started_at = $3, plan_expires_at = $4,
+       trial_ends_at = CASE WHEN trial_ends_at IS NULL OR trial_ends_at > now() THEN now() ELSE trial_ends_at END,
+       updated_at = now()
+     WHERE id = $1
+     RETURNING *`,
+    [userId, plan, startedAtIso, expiresAtIso]
+  );
+  return rows[0] || null;
+}
+
 export interface StoredMessage {
   id: string;
   conversationId: string;
@@ -283,6 +458,15 @@ export async function addMessage(q: Queryable, userId: number, m: StoredMessage)
   );
   // Bump the conversation so the most recently used one floats to the top.
   await q.query(`UPDATE conversations SET updated_at = now() WHERE id = $1 AND user_id = $2`, [m.conversationId, userId]);
+}
+
+/**
+ * Delete a single message the user owns. Used to unwind the optimistic save
+ * when a question is blocked by the paywall, so no orphan question lingers in
+ * the study log (an orphan would also make the next ask look like a follow-up).
+ */
+export async function deleteMessage(q: Queryable, userId: number, conversationId: string, messageId: string): Promise<void> {
+  await q.query(`DELETE FROM messages WHERE id = $3 AND user_id = $1 AND conversation_id = $2`, [userId, conversationId, messageId]);
 }
 
 // ---- Conversations (separate chat windows) ----
