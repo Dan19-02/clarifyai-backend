@@ -31,7 +31,8 @@ if (!apiKey) {
 const osBaseUrl = process.env.OPENSOURCE_BASE_URL;
 const osApiKey = process.env.OPENSOURCE_API_KEY;
 const osModel = process.env.OPENSOURCE_MODEL;
-const openSourceEnabled = Boolean(osBaseUrl && osModel);
+// Exported for notebook.ts: Clarify notes try the same MiniMax brain first.
+export const openSourceEnabled = Boolean(osBaseUrl && osModel);
 // How long to wait for the open-source brain before falling back to Gemini.
 // The free NVIDIA NIM tier can queue for minutes (measured 170s on a routine
 // answer), so this caps the dead wait. On a paid MiniMax plan that responds in
@@ -49,7 +50,8 @@ function toOpenAIMessages(history: any, userContent: string) {
   return messages;
 }
 
-async function callOpenSource(
+// Exported for notebook.ts (Clarify notes use the same MiniMax brain).
+export async function callOpenSource(
   systemInstruction: string,
   messages: { role: string; content: string }[],
   temperature = 0.7,
@@ -211,9 +213,9 @@ async function safe<T>(fn: () => Promise<T>): Promise<T | null> {
   }
 }
 
-// ---- Per-user rate limiting ----
+// ---- Per-user rate limiting (exported for notebook.ts) ----
 const rateBuckets = new Map<string, { count: number; resetAt: number }>();
-function rateLimit(key: string, max: number, windowMs = 60_000): boolean {
+export function rateLimit(key: string, max: number, windowMs = 60_000): boolean {
   const now = Date.now();
   const b = rateBuckets.get(key);
   if (!b || now > b.resetAt) {

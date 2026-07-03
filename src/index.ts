@@ -8,6 +8,7 @@ import { initDb, dbMode } from "./db.js";
 import { authRouter } from "./auth.js";
 import { aiRouter, attachLiveWebSocket } from "./ai.js";
 import { billingRouter, razorpayWebhookHandler } from "./billing.js";
+import { notebookRouter } from "./notebook.js";
 import { ingestKnowledge } from "./knowledge.js";
 
 const app = express();
@@ -41,6 +42,7 @@ app.use(express.urlencoded({ extended: true, limit: "50mb" }));
 app.get("/api/health", (_req, res) => res.json({ ok: true, db: dbMode }));
 app.use("/api", authRouter);
 app.use("/api", billingRouter);
+app.use("/api", notebookRouter);
 app.use("/api", aiRouter);
 
 const PORT = Number(process.env.PORT) || 4000;

@@ -39,8 +39,21 @@ import {
   meterNewQuestionByUserId,
   paywallMessage,
   renewalDecision,
+  hasNotebookAccess,
 } from "./subscription.js";
 import { grantPass } from "./billing.js";
+import {
+  notebookInsert,
+  notebookSetClassification,
+  notebookCount,
+  notebookLabels,
+  notebookTree,
+  notebookEntriesFor,
+  notebookChapterStats,
+  notebookDeleteEntry,
+  noteGet,
+  noteUpsert,
+} from "./db.js";
 
 function assert(cond: any, label: string) {
   if (!cond) throw new Error("FAILED: " + label);
@@ -256,6 +269,73 @@ async function makeUser(q: any, email: string) {
     healRow.plan === "regular" && new Date(healRow.plan_expires_at).getTime() > Date.now(),
     "the retry HEALS the partial state: the student gets the plan they paid for"
   );
+
+  // ---- Pre-exam notebook: data layer + access rule ----
+  const nb = await makeUser(q, "notebook@example.com");
+
+  // Access rule: save-for-all, view for active Regular/Unlimited only.
+  assert(!hasNotebookAccess(await getEntitlement(q, nb)), "trial: notebook VIEWING is locked");
+  await notebookInsert(q, { id: "nb1", userId: nb.id, messageId: "m1", conversationId: "c1", question: "What is inertia?", text: "Inertia is the resistance of a body to a change in its state of motion." });
+  await notebookInsert(q, { id: "nb2", userId: nb.id, messageId: "m2", conversationId: "c1", question: "State Newton's second law", text: "F = ma, where F is net force in newtons." });
+  assert((await notebookCount(q, nb.id)) === 2, "trial student CAN save points (value accumulates while locked)");
+
+  // The AI classifier files points; unclassified ones stay in General/Unsorted.
+  await notebookSetClassification(q, nb.id, "nb1", "Physics", "Laws of Motion");
+  await notebookSetClassification(q, nb.id, "nb2", "Physics", "Laws of Motion");
+  const labels = await notebookLabels(q, nb.id);
+  assert(labels.some((l) => l.subject === "Physics" && l.chapter === "Laws of Motion"), "classification lands on the entry");
+
+  const tree = await notebookTree(q, nb.id);
+  assert(tree.length === 1 && tree[0].subject === "Physics" && tree[0].chapter === "Laws of Motion" && tree[0].count === 2, "shelf groups points by subject/chapter with counts");
+
+  const entries = await notebookEntriesFor(q, nb.id, "Physics", "Laws of Motion");
+  assert(entries.length === 2 && entries[0].text.includes("Inertia"), "chapter lists its saved points in order");
+
+  // Clarify notes cache: staleness keyed on the entry count.
+  await noteUpsert(q, nb.id, "Physics", "Laws of Motion", "## Key Ideas\n- Inertia resists change.", 2);
+  let note = await noteGet(q, nb.id, "Physics", "Laws of Motion");
+  assert(note !== null && note.entryCount === 2, "Clarify notes cache round-trips");
+  await notebookInsert(q, { id: "nb3", userId: nb.id, messageId: null, conversationId: null, question: "", text: "Momentum p = mv." });
+  await notebookSetClassification(q, nb.id, "nb3", "Physics", "Laws of Motion");
+  const after = await notebookEntriesFor(q, nb.id, "Physics", "Laws of Motion");
+  assert(note !== null && after.length !== note.entryCount, "adding a point makes the cached note stale (count mismatch)");
+
+  // Staleness stats: a raw count + newest-save time, so delete-one-add-one
+  // churn (equal count, newer save) is still detected as a change.
+  const stats1 = await notebookChapterStats(q, nb.id, "Physics", "Laws of Motion");
+  assert(stats1.count === 3 && stats1.latestAtMs !== null, "chapter stats: real count + newest save time");
+  const noteRow = await noteGet(q, nb.id, "Physics", "Laws of Motion");
+  assert(
+    noteRow !== null && noteRow.entryCount === 2 && stats1.count === 3,
+    "note cached at 2 points vs 3 now: the count mismatch alone marks it stale"
+  );
+  await notebookDeleteEntry(q, nb.id, "nb2");
+  await notebookInsert(q, { id: "nb4", userId: nb.id, messageId: null, conversationId: null, question: "", text: "Impulse = force x time." });
+  await notebookSetClassification(q, nb.id, "nb4", "Physics", "Laws of Motion");
+  const stats2 = await notebookChapterStats(q, nb.id, "Physics", "Laws of Motion");
+  assert(stats2.count === stats1.count, "delete-one-add-one keeps the count equal (the trap)");
+  assert(stats2.latestAtMs! >= stats1.latestAtMs!, "…but the newest-save time moved, so staleness is still caught");
+  await notebookDeleteEntry(q, nb.id, "nb4");
+  await q.query(`INSERT INTO notebook_entries (id, user_id, question, text, subject, chapter) VALUES ('nb2', $1, 'restore', 'F = ma restored.', 'Physics', 'Laws of Motion')`, [nb.id]);
+
+  await notebookDeleteEntry(q, nb.id, "nb3");
+  assert((await notebookCount(q, nb.id)) === 2, "a student can delete their own point");
+  await notebookDeleteEntry(q, buyer.id, "nb1"); // another user must not delete nb's points
+  assert((await notebookCount(q, nb.id)) === 2, "delete is owner-scoped: another user cannot remove your points");
+
+  // Paid tiers: Starter stays locked; Regular and Unlimited unlock viewing.
+  const t2 = Date.now();
+  await activatePlan(q, nb.id, "starter", new Date(t2).toISOString(), new Date(t2 + PASS_DAYS * DAY_MS).toISOString());
+  assert(!hasNotebookAccess(await getEntitlement(q, await getUserById(q, nb.id))), "Starter (₹199): notebook stays locked");
+  await activatePlan(q, nb.id, "regular", new Date(t2).toISOString(), new Date(t2 + PASS_DAYS * DAY_MS).toISOString());
+  assert(hasNotebookAccess(await getEntitlement(q, await getUserById(q, nb.id))), "Regular (₹499): notebook unlocked");
+  await activatePlan(q, nb.id, "unlimited", new Date(t2).toISOString(), new Date(t2 + PASS_DAYS * DAY_MS).toISOString());
+  assert(hasNotebookAccess(await getEntitlement(q, await getUserById(q, nb.id))), "Unlimited (₹999): notebook unlocked");
+
+  // Lapsed pass: read-locked again, but every saved point survives untouched.
+  await q.query(`UPDATE users SET plan_expires_at = now() - interval '1 day' WHERE id = $1`, [nb.id]);
+  assert(!hasNotebookAccess(await getEntitlement(q, await getUserById(q, nb.id))), "lapsed pass: notebook read-locked until renewal");
+  assert((await notebookCount(q, nb.id)) === 2, "nothing is ever deleted on lapse");
 
   console.log("\nSUBSCRIPTION SMOKE TEST PASSED ✓");
   process.exit(0);

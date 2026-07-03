@@ -162,6 +162,17 @@ export async function getEntitlement(q: Queryable, row: any, nowMs = Date.now())
   return resolveEntitlement(row, used, nowMs);
 }
 
+/**
+ * Pre-exam notebook access (user decision 2026-07-03): SAVING points is open
+ * to every account, but VIEWING the notebook and generating Clarify notes
+ * needs an active Regular or Unlimited pass. Trial and Starter save with
+ * locked viewing; a lapsed pass read-locks the notebook (never deletes it)
+ * until renewal.
+ */
+export function hasNotebookAccess(ent: Entitlement): boolean {
+  return ent.state === "active" && (ent.plan === "regular" || ent.plan === "unlimited");
+}
+
 // ---- Renewal policy ----
 
 export interface RenewalDecision {

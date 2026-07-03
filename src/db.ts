@@ -189,6 +189,34 @@ CREATE TABLE IF NOT EXISTS explanation_cache (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Pre-exam notebook: lines a student selected from answers, auto-filed by AI
+-- into subject/chapter. Saving is open to every account (value accumulates);
+-- VIEWING the notebook requires an active Regular or Unlimited pass.
+CREATE TABLE IF NOT EXISTS notebook_entries (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  message_id TEXT,
+  conversation_id TEXT,
+  question TEXT NOT NULL DEFAULT '',
+  text TEXT NOT NULL,
+  subject TEXT NOT NULL DEFAULT 'General',
+  chapter TEXT NOT NULL DEFAULT 'Unsorted',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_notebook_user ON notebook_entries(user_id, subject, chapter, created_at);
+
+-- Cached "Clarify notes": one AI-generated revision sheet per chapter, rebuilt
+-- only when the chapter's saved points change (entry_count is the staleness key).
+CREATE TABLE IF NOT EXISTS notebook_notes (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  subject TEXT NOT NULL,
+  chapter TEXT NOT NULL,
+  text TEXT NOT NULL,
+  entry_count INTEGER NOT NULL DEFAULT 0,
+  generated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, subject, chapter)
+);
+
 CREATE TABLE IF NOT EXISTS knowledge_chunks (
   id TEXT PRIMARY KEY,
   subject TEXT,
@@ -465,6 +493,147 @@ export async function activatePlan(
     [userId, plan, startedAtIso, expiresAtIso]
   );
   return rows[0] || null;
+}
+
+// ---- Pre-exam notebook ----
+
+export interface NotebookEntryInsert {
+  id: string;
+  userId: number;
+  messageId: string | null;
+  conversationId: string | null;
+  question: string;
+  text: string;
+}
+
+/** Save a selected snippet. Files under General/Unsorted until the classifier lands. */
+export async function notebookInsert(q: Queryable, e: NotebookEntryInsert): Promise<void> {
+  await q.query(
+    `INSERT INTO notebook_entries (id, user_id, message_id, conversation_id, question, text)
+     VALUES ($1,$2,$3,$4,$5,$6)`,
+    [e.id, e.userId, e.messageId, e.conversationId, e.question, e.text]
+  );
+}
+
+/** The async classifier files a saved point under its real subject/chapter. */
+export async function notebookSetClassification(
+  q: Queryable,
+  userId: number,
+  id: string,
+  subject: string,
+  chapter: string
+): Promise<void> {
+  await q.query(`UPDATE notebook_entries SET subject = $3, chapter = $4 WHERE id = $1 AND user_id = $2`, [
+    id,
+    userId,
+    subject,
+    chapter,
+  ]);
+}
+
+export async function notebookCount(q: Queryable, userId: number): Promise<number> {
+  const { rows } = await q.query(`SELECT count(*) AS n FROM notebook_entries WHERE user_id = $1`, [userId]);
+  return Number(rows[0]?.n || 0);
+}
+
+/** Distinct subject/chapter labels this student already has (keeps the AI's taxonomy stable). */
+export async function notebookLabels(q: Queryable, userId: number): Promise<{ subject: string; chapter: string }[]> {
+  const { rows } = await q.query(
+    `SELECT DISTINCT subject, chapter FROM notebook_entries WHERE user_id = $1 LIMIT 100`,
+    [userId]
+  );
+  return rows.map((r) => ({ subject: r.subject, chapter: r.chapter }));
+}
+
+/** Subjects -> chapters -> counts, for the notebook's shelf view. */
+export async function notebookTree(
+  q: Queryable,
+  userId: number
+): Promise<{ subject: string; chapter: string; count: number; latestAt: string }[]> {
+  const { rows } = await q.query(
+    `SELECT subject, chapter, count(*) AS n, max(created_at) AS latest
+     FROM notebook_entries WHERE user_id = $1
+     GROUP BY subject, chapter
+     ORDER BY subject ASC, max(created_at) DESC`,
+    [userId]
+  );
+  return rows.map((r) => ({
+    subject: r.subject,
+    chapter: r.chapter,
+    count: Number(r.n),
+    latestAt: new Date(r.latest).toISOString(),
+  }));
+}
+
+/** Count + newest save time for one chapter: the Clarify-notes staleness key.
+ *  A raw count (not a capped fetch length) so staleness can never pin "fresh". */
+export async function notebookChapterStats(
+  q: Queryable,
+  userId: number,
+  subject: string,
+  chapter: string
+): Promise<{ count: number; latestAtMs: number | null }> {
+  const { rows } = await q.query(
+    `SELECT count(*) AS n, max(created_at) AS latest FROM notebook_entries
+     WHERE user_id = $1 AND subject = $2 AND chapter = $3`,
+    [userId, subject, chapter]
+  );
+  const n = Number(rows[0]?.n || 0);
+  return { count: n, latestAtMs: n > 0 && rows[0].latest ? new Date(rows[0].latest).getTime() : null };
+}
+
+export async function notebookEntriesFor(q: Queryable, userId: number, subject: string, chapter: string) {
+  // LIMIT matches MAX_ENTRIES_PER_USER (2000), so a chapter can never hold
+  // more rows than this fetch returns and no saved point is ever hidden.
+  const { rows } = await q.query(
+    `SELECT id, message_id, conversation_id, question, text, created_at
+     FROM notebook_entries WHERE user_id = $1 AND subject = $2 AND chapter = $3
+     ORDER BY created_at ASC LIMIT 2000`,
+    [userId, subject, chapter]
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    messageId: r.message_id,
+    conversationId: r.conversation_id,
+    question: r.question || "",
+    text: r.text,
+    createdAt: new Date(r.created_at).toISOString(),
+  }));
+}
+
+export async function notebookDeleteEntry(q: Queryable, userId: number, id: string): Promise<void> {
+  await q.query(`DELETE FROM notebook_entries WHERE id = $2 AND user_id = $1`, [userId, id]);
+}
+
+export interface NotebookNote {
+  text: string;
+  entryCount: number;
+  generatedAt: string;
+}
+
+export async function noteGet(q: Queryable, userId: number, subject: string, chapter: string): Promise<NotebookNote | null> {
+  const { rows } = await q.query(
+    `SELECT text, entry_count, generated_at FROM notebook_notes WHERE user_id = $1 AND subject = $2 AND chapter = $3`,
+    [userId, subject, chapter]
+  );
+  if (!rows[0]) return null;
+  return { text: rows[0].text, entryCount: Number(rows[0].entry_count), generatedAt: new Date(rows[0].generated_at).toISOString() };
+}
+
+export async function noteUpsert(
+  q: Queryable,
+  userId: number,
+  subject: string,
+  chapter: string,
+  text: string,
+  entryCount: number
+): Promise<void> {
+  await q.query(
+    `INSERT INTO notebook_notes (user_id, subject, chapter, text, entry_count, generated_at)
+     VALUES ($1,$2,$3,$4,$5, now())
+     ON CONFLICT (user_id, subject, chapter) DO UPDATE SET text = EXCLUDED.text, entry_count = EXCLUDED.entry_count, generated_at = now()`,
+    [userId, subject, chapter, text, entryCount]
+  );
 }
 
 export interface StoredMessage {
