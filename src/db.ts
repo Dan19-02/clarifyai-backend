@@ -39,16 +39,40 @@ export let dbMode: "postgres" | "memory" = "memory";
  * - LOCAL url or unset (development): single attempt, then the zero-setup
  *   in-memory fallback, same as always.
  */
+/**
+ * Managed Postgres (Neon, Render, Supabase) presents a certificate signed by a
+ * provider CA that is not in Node's trust store, so we connect with
+ * `ssl: { rejectUnauthorized: false }`. The catch: if the URL carries an
+ * `sslmode` param, the current pg-connection-string maps `require`/`prefer`/
+ * `verify-ca` to `verify-full`, which turns certificate verification back ON and
+ * overrides our explicit ssl option, so the handshake dies with "self-signed
+ * certificate in certificate chain". Stripping the libpq ssl params leaves our
+ * explicit ssl config as the single source of truth (and silences the
+ * pg-connection-string deprecation warning).
+ */
+export function stripSslParams(raw: string): string {
+  try {
+    const u = new URL(raw);
+    for (const p of ["sslmode", "ssl", "sslrootcert", "sslcert", "sslkey"]) {
+      u.searchParams.delete(p);
+    }
+    return u.toString();
+  } catch {
+    return raw; // not a parseable URL: leave it untouched
+  }
+}
+
 export async function initDb(): Promise<void> {
   const url = process.env.DATABASE_URL;
   if (url) {
     const isLocal = /localhost|127\.0\.0\.1/.test(url);
+    const connectionString = stripSslParams(url);
     const attempts = isLocal ? 1 : Math.max(1, Number(process.env.DB_CONNECT_ATTEMPTS) || 6);
     const connectTimeoutMs = Math.max(1_000, Number(process.env.DB_CONNECT_TIMEOUT_MS) || 15_000);
 
     for (let attempt = 1; attempt <= attempts; attempt++) {
       const candidate = new Pool({
-        connectionString: url,
+        connectionString,
         ssl: process.env.PGSSL === "false" || isLocal ? false : { rejectUnauthorized: false },
         connectionTimeoutMillis: connectTimeoutMs,
       });
