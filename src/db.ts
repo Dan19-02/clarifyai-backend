@@ -166,7 +166,15 @@ CREATE TABLE IF NOT EXISTS knowledge_chunks (
 
 export async function initSchema(q: Queryable = pool): Promise<void> {
   await q.query(SCHEMA_SQL);
-  // Defensive migrations for databases created before newer columns existed.
+  await runMigrations(q);
+}
+
+/**
+ * Defensive migrations for databases created before newer columns existed.
+ * Split from initSchema so tests can simulate a redeploy against an existing
+ * database (pg-mem cannot re-run CREATE TABLE IF NOT EXISTS; real Postgres can).
+ */
+export async function runMigrations(q: Queryable = pool): Promise<void> {
   for (const sql of [
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS conversation_id TEXT`,
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachments JSONB NOT NULL DEFAULT '[]'::jsonb`,
@@ -176,8 +184,12 @@ export async function initSchema(q: Queryable = pool): Promise<void> {
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_ends_at TIMESTAMPTZ`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_started_at TIMESTAMPTZ`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_expires_at TIMESTAMPTZ`,
-    // Give any pre-existing account a trial dated from when it was created.
-    `UPDATE users SET trial_ends_at = created_at + interval '7 days' WHERE trial_ends_at IS NULL`,
+    // Existing early-access accounts (created before billing shipped) get a
+    // FRESH week from the day this code first runs, honouring the "free while
+    // in early access, plans switch on at launch" promise. Runs once per
+    // account: after this backfill, trial_ends_at is never NULL again. New
+    // signups are unaffected (createUser stamps signup + 7 days explicitly).
+    `UPDATE users SET trial_ends_at = now() + interval '7 days' WHERE trial_ends_at IS NULL`,
   ]) {
     try {
       await q.query(sql);

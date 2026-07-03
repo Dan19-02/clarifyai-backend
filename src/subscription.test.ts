@@ -14,6 +14,7 @@
 import { newDb } from "pg-mem";
 import {
   initSchema,
+  runMigrations,
   createUser,
   getUserById,
   createPayment,
@@ -187,6 +188,21 @@ async function makeUser(q: any, email: string) {
   const secondRow = await getUserById(q, buyer.id);
   ent = await getEntitlement(q, secondRow);
   assert(ent.used === 0 && ent.remaining === 100, "a renewed pass starts a fresh counter");
+
+  // ---- Legacy early-access accounts: a FRESH week from the deploy day ----
+  // Accounts created before billing shipped have trial_ends_at = NULL; the
+  // initSchema backfill gives them 7 days from when the new code first runs
+  // (never from their old signup date, which would paywall them instantly).
+  const legacy = await makeUser(q, "legacy@example.com");
+  await q.query(`UPDATE users SET trial_ends_at = NULL WHERE id = $1`, [legacy.id]);
+  await runMigrations(q); // deploy: migrations run again on the existing DB
+  const legacyRow = await getUserById(q, legacy.id);
+  const legacyEnds = new Date(legacyRow.trial_ends_at).getTime();
+  assert(
+    Math.abs(legacyEnds - Date.now() - TRIAL_DAYS * DAY_MS) < 60_000,
+    "pre-billing account gets a fresh 7-day trial from deploy day, not signup day"
+  );
+  assert((await getEntitlement(q, legacyRow)).active, "legacy early-access account is NOT paywalled on deploy");
 
   // ---- Renewal policy: paid days are never destroyed ----
   const now2 = Date.now();
