@@ -43,6 +43,9 @@ const KEY_SECRET = process.env.RAZORPAY_KEY_SECRET || "";
 const WEBHOOK_SECRET = process.env.RAZORPAY_WEBHOOK_SECRET || "";
 const RAZORPAY_API = "https://api.razorpay.com/v1";
 
+/** The ONLY support contact. All student-facing "reach us" copy uses this. */
+const SUPPORT_EMAIL = "support@clarifyai.in";
+
 export const billingConfigured = Boolean(KEY_ID && KEY_SECRET);
 if (!billingConfigured) {
   console.warn("[Billing] RAZORPAY_KEY_ID / RAZORPAY_KEY_SECRET not set: payments are disabled until they are.");
@@ -224,8 +227,7 @@ billingRouter.post("/billing/verify", requireAuth, async (req: Request, res: Res
       // Honest: no automatic refund exists. If the money really left their
       // account, the webhook backstop usually activates the plan by itself.
       return res.status(400).json({
-        error:
-          "We could not verify this payment. If money left your account, your plan usually switches on by itself within a few minutes; if it does not, contact us and we will set it right.",
+        error: `We could not verify this payment. If money left your account, your plan usually switches on by itself within a few minutes; if it does not, write to ${SUPPORT_EMAIL} and we will set it right.`,
       });
     }
 
@@ -235,7 +237,7 @@ billingRouter.post("/billing/verify", requireAuth, async (req: Request, res: Res
     res.json({ ok: true, subscription: await getEntitlement(pool, row) });
   } catch (err: any) {
     console.error("Verify payment error:", err);
-    res.status(500).json({ error: "Something went wrong confirming your payment. Please contact us if money was deducted." });
+    res.status(500).json({ error: `Something went wrong confirming your payment. If money was deducted, write to ${SUPPORT_EMAIL} and we will set it right.` });
   }
 });
 
