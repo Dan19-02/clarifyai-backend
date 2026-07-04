@@ -258,8 +258,11 @@ export async function verifyAnswer(question: string, answer: string): Promise<Ve
             {
               text:
                 `Student's question:\n${question}\n\nDraft answer to review:\n${answer}\n\n` +
-                `Carefully check it for any factual error, wrong formula, or calculation mistake. ` +
-                `If you find any, return a corrected version in the SAME format and tone. ` +
+                `Carefully check it for: (1) any factual error, wrong formula, or calculation mistake; ` +
+                `(2) any FALSE ABSOLUTE, a rule of thumb stated as "always", "never", "hamesha" or "kabhi nahi" that has real exceptions, which you must soften to "usually" or "in most cases" WITHOUT weakening a genuinely universal law; ` +
+                `(3) the MAIN worked solution left with only a method but no final numerical result, which you should finish. ` +
+                `CRITICAL: preserve exactly as-is the closing self-check question the tutor poses to the student. NEVER answer, solve, hint at, or complete that closing question; it must stay open and unanswered. Item (3) applies only to the main solution, never to the closing check. ` +
+                `If you find a real issue in (1) to (3), return a corrected version in the SAME format, language, and warm tone. ` +
                 `If it is fully correct, return it unchanged. Output ONLY the final answer.`,
             },
           ],
@@ -268,7 +271,7 @@ export async function verifyAnswer(question: string, answer: string): Promise<Ve
       config: {
         temperature: 0.1,
         systemInstruction:
-          "You are a meticulous subject examiner for Indian board/JEE/NEET material. You fix factual and mathematical errors in tutoring answers while preserving the warm tone and any section/notebook formatting. Output only the (corrected) answer.",
+          "You are a meticulous subject examiner for Indian board/JEE/NEET material. You fix factual and mathematical errors, soften false absolutes that have real exceptions, and finish the main worked solution if it stops short of its numerical result, all while preserving the warm tone, the student's language, and any section/notebook formatting. You NEVER answer or complete the closing self-check question the tutor leaves for the student; that always stays open. Output only the (corrected) answer.",
       },
     });
     // An empty examiner response means nothing was actually checked.
