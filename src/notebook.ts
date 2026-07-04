@@ -21,7 +21,7 @@ import type { Request, Response } from "express";
 import crypto from "crypto";
 import { requireAuth } from "./auth.js";
 import { ai, apiKey } from "./gemini.js";
-import { callOpenSource, openSourceEnabled, rateLimit } from "./ai.js";
+import { rateLimit } from "./ai.js";
 import {
   pool,
   getUserById,
@@ -393,25 +393,19 @@ notebookRouter.post("/notebook/notes", requireAuth, async (req: Request, res: Re
       const system = notesSystemInstruction(profile);
       const userContent = buildNotesContent(subject, chapter, entries);
 
-      // MiniMax first (the house teaching brain), Gemini as the fallback: the
-      // same resilience order as chat, so notes stay available when NIM queues.
-      let text: string | null = null;
-      if (openSourceEnabled) {
-        try {
-          text = await callOpenSource(system, [{ role: "user", content: userContent }], 0.4, undefined, "MINIMAX_NOTES");
-        } catch (e: any) {
-          console.warn(`[NOTEBOOK_NOTES] MiniMax failed (${e?.message}); falling back to Gemini.`);
-        }
-      }
-      if (!text) {
-        if (!apiKey) throw new Error("notes-unavailable");
-        const resp = await ai.models.generateContent({
-          model: "gemini-3.5-flash",
-          contents: [{ role: "user", parts: [{ text: userContent }] }],
-          config: { systemInstruction: system, temperature: 0.4 },
-        });
-        text = resp.text || null;
-      }
+      // Clarify notes run on Gemini Flash, same brain as normal chat answers
+      // (the MiniMax-first path was retired on the all_models_set_to_gemini
+      // branch).
+      if (!apiKey) throw new Error("notes-unavailable");
+      const t0 = Date.now();
+      console.log(`[GEMINI_NOTES] start (chapter=${chapter})`);
+      const resp = await ai.models.generateContent({
+        model: "gemini-3.5-flash",
+        contents: [{ role: "user", parts: [{ text: userContent }] }],
+        config: { systemInstruction: system, temperature: 0.4 },
+      });
+      const text = resp.text || null;
+      console.log(`[GEMINI_NOTES] end - ${((Date.now() - t0) / 1000).toFixed(1)}s (${text ? text.length + " chars" : "EMPTY"})`);
       if (!text) throw new Error("notes-unavailable");
 
       await noteUpsert(pool, uid, subject, chapter, text, stats.count);

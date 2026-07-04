@@ -874,11 +874,24 @@ export async function knowledgeInsert(q: Queryable, c: KnowledgeChunk): Promise<
   );
 }
 
+/** Ids already ingested, so startup can top up only the missing seed chunks. */
+export async function knowledgeIds(q: Queryable): Promise<string[]> {
+  const { rows } = await q.query(`SELECT id FROM knowledge_chunks`);
+  return rows.map((r) => r.id);
+}
+
 export async function knowledgeAll(
   q: Queryable
-): Promise<{ subject: string; topic: string; board: string; content: string; embedding: number[] }[]> {
-  const { rows } = await q.query(`SELECT subject, topic, board, content, embedding FROM knowledge_chunks`);
-  return rows.map((r) => ({ subject: r.subject, topic: r.topic, board: r.board, content: r.content, embedding: r.embedding }));
+): Promise<{ subject: string; topic: string; board: string; grade: string; content: string; embedding: number[] }[]> {
+  const { rows } = await q.query(`SELECT subject, topic, board, grade, content, embedding FROM knowledge_chunks`);
+  return rows.map((r) => ({
+    subject: r.subject,
+    topic: r.topic,
+    board: r.board,
+    grade: r.grade || "",
+    content: r.content,
+    embedding: r.embedding,
+  }));
 }
 
 /** Purge the knowledge base (used when stored vectors no longer match the live embedding model). */

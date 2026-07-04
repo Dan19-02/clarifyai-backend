@@ -12,7 +12,7 @@
  * - verifyAnswer(): optional deep-verify examiner pass.
  */
 import { ai, apiKey } from "./gemini.js";
-import { pool, knowledgeCount, knowledgeInsert, knowledgeAll, knowledgeDeleteAll, cacheClearMismatchedEmbeddings } from "./db.js";
+import { pool, knowledgeCount, knowledgeIds, knowledgeInsert, knowledgeAll, knowledgeDeleteAll, cacheClearMismatchedEmbeddings } from "./db.js";
 
 // gemini-embedding-001 is the live embeddings model. text-embedding-004 was
 // retired from the API (404s as of 2026-07-02) and is no longer tried.
@@ -115,6 +115,16 @@ const SEED_CORPUS = [
     content: "One mole = 6.022×10²³ particles (Avogadro's number). Moles = mass / molar mass. Molar volume of an ideal gas at STP ≈ 22.4 L." },
   { id: "k-trig", subject: "Mathematics", topic: "Trigonometric Ratios", board: "General", grade: "10",
     content: "In a right triangle: sin θ = opposite/hypotenuse, cos θ = adjacent/hypotenuse, tan θ = opposite/adjacent. Identity: sin²θ + cos²θ = 1." },
+  { id: "k-refraction", subject: "Physics", topic: "Refraction of Light", board: "General", grade: "10",
+    content: "Refraction: light bends when it crosses into another medium because its speed changes; it bends toward the normal entering a denser medium (air to water/glass) and away from the normal when leaving. Refractive index n = c/v (no units). Snell's law: sin i / sin r is constant for a given pair of media. Everyday effects: a pencil or straw part-dipped in water looks bent at the surface; a coin at the bottom of water looks raised (apparent depth is less than real depth)." },
+  { id: "k-refraction-cbse", subject: "Physics", topic: "Refraction in the CBSE/NCERT syllabus", board: "CBSE", grade: "10",
+    content: "For CBSE/NCERT students, refraction of light is taught in the Class 10 Science chapter 'Light: Reflection and Refraction' (laws of refraction, refractive index, lenses) and returns in Class 12 Physics 'Ray Optics and Optical Instruments'. Class 11 physics does not revisit refraction, so a Class 11 student met it in Class 10 and will see it again in Class 12 and in JEE/NEET." },
+  { id: "k-ray-optics-12", subject: "Physics", topic: "Ray Optics (Class 12)", board: "CBSE", grade: "12",
+    content: "NCERT Class 12 Physics, chapter 'Ray Optics and Optical Instruments': refraction at plane and spherical surfaces, total internal reflection (critical angle, optical fibres), lens maker's formula 1/f = (n-1)(1/R₁ - 1/R₂), magnification, microscopes and telescopes. Builds directly on the Class 10 Light chapter." },
+  { id: "k-free-fall", subject: "Physics", topic: "Free Fall (Motion in a Straight Line)", board: "General", grade: "11",
+    content: "Free fall: motion under gravity alone. 'Dropped' means u = 0; then v = g·t, h = ½·g·t², v² = 2·g·h. g ≈ 9.8 m/s² (many problems use 10 for clean numbers, which slightly changes answers). Common traps: forgetting u = 0 for a dropped body, mixing sign conventions for upward vs downward motion, dropping units. In NCERT (CBSE) this sits in Class 11 Physics, chapter 'Motion in a Straight Line'." },
+  { id: "k-electricity-10", subject: "Physics", topic: "Electricity (circuits)", board: "General", grade: "10",
+    content: "Series circuit: the same current flows through every element and voltages add (R_eq = R₁ + R₂ + ...). Parallel circuit: the same voltage sits across each branch and currents add (1/R_eq = 1/R₁ + 1/R₂ + ...). Ohm's law V = I·R applies per element; power P = V·I = I²·R. In NCERT (CBSE) this is the Class 10 Science chapter 'Electricity'." },
   // Board / exam-specific framing (accurate study guidance, not invented facts)
   { id: "k-cbse", subject: "Study Guidance", topic: "CBSE approach", board: "CBSE", grade: "11",
     content: "CBSE exams are closely based on NCERT textbooks. Answers should be clear and to the point, with stepwise marking; practise NCERT examples and back-exercise questions and previous years' papers." },
@@ -142,7 +152,22 @@ export async function ingestKnowledge(): Promise<void> {
       const rows = probe ? await knowledgeAll(pool) : [];
       const stale = probe ? rows.some((r) => Array.isArray(r.embedding) && r.embedding.length !== probe.length) : false;
       if (!stale) {
-        console.log(`[RAG] Knowledge base ready (${existing} chunks, multi-board).`);
+        // Top up seed chunks added since this database was first ingested;
+        // without this, new corpus entries never land on an existing install.
+        const have = new Set(await knowledgeIds(pool));
+        const missing = SEED_CORPUS.filter((c) => !have.has(c.id));
+        if (missing.length > 0) {
+          let added = 0;
+          for (const c of missing) {
+            const e = await embed(c.content);
+            if (!e) continue;
+            await knowledgeInsert(pool, { ...c, embedding: e });
+            added++;
+          }
+          console.log(`[RAG] Topped up ${added}/${missing.length} new knowledge chunks (${existing} already present).`);
+        } else {
+          console.log(`[RAG] Knowledge base ready (${existing} chunks, multi-board).`);
+        }
         return;
       }
       console.warn(`[RAG] Stored embeddings do not match the live model (${probe!.length} dims): re-ingesting the corpus and clearing mismatched cache vectors.`);
@@ -195,8 +220,15 @@ export async function retrieveContext(
     .sort((a, b2) => b2.s - a.s)
     .slice(0, k);
   if (!scored.length) return null;
+  // The class level travels with every note so the model can never honestly
+  // place a Class 10 chapter inside a Class 11 student's own book.
   return scored
-    .map((x) => `• [${x.r.subject}: ${x.r.topic}${x.r.board && x.r.board !== "General" ? " · " + x.r.board : ""}] ${x.r.content}`)
+    .map(
+      (x) =>
+        `• [${x.r.subject}: ${x.r.topic}${x.r.board && x.r.board !== "General" ? " · " + x.r.board : ""}${
+          x.r.grade ? ` · Class ${x.r.grade}` : ""
+        }] ${x.r.content}`
+    )
     .join("\n\n");
 }
 
