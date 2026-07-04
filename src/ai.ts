@@ -344,8 +344,14 @@ function classifyQuery(message: string): "standard" | "thinking" | "search" {
     /\b(latest|current|this year|up to date|up-to-date)\b/.test(m) ||
     /\b(today'?s|recent) (news|headlines|weather|market|match|score|price|rate)s?\b/.test(m) ||
     /\b20[2-9]\d\b/.test(m) ||
-    /\bwho (won|is the (current|present)|holds)\b/.test(m) ||
-    /\b(price|cost) of\b/.test(m)
+    // "who is the current/present ..." (any office or title)
+    /\bwho (is|are|'s) (the )?(current|present|new|latest)\b/.test(m) ||
+    // office-holder lookups even without the word "current": "who is the CM of Kolkata".
+    // These are current-affairs by nature and change with every election/appointment,
+    // so route them to grounded search rather than answer from a stale training prior.
+    /\bwho (won|holds|leads|heads|is|are|'s)\b.*\b(cm|chief minister|deputy cm|dcm|pm|prime minister|president|vice[- ]?president|governor|mayor|chairman|chairperson|ceo|captain|coach|minister|mla|mp|speaker|chief justice|chief secretary)\b/.test(m) ||
+    /\b(current|present|new|latest)\s+(\w+\s+){0,3}(cm|chief minister|pm|prime minister|president|governor|mayor|ceo|captain|winner|champion)\b/.test(m) ||
+    /\b(price|cost|rate|value) of\b/.test(m)
   ) {
     return "search";
   }
@@ -362,13 +368,26 @@ QUANTITATIVE / PROBLEM-SOLVING MODE, this question needs careful reasoning:
 - After the final answer, RE-CHECK it: verify the units and recompute or plug back a key step, then state the verified final answer clearly.
 - If the problem is missing data or is ambiguous, say what's missing rather than assuming.`;
 
+// Appended when the question is a current-affairs / live-fact lookup. The point
+// of failure it fixes: the model has fresh Google-Search results attached but
+// still answers from a stale training prior (e.g. naming a former Chief Minister).
+const SEARCH_ADDENDUM = `
+
+CURRENT-INFORMATION MODE, this question asks for a real-world fact that can change over time:
+- Answer from the LIVE SEARCH RESULTS you are given, never from your own memory. Your training is a fixed snapshot and is very likely out of date on this; whenever the fresh sources disagree with what you recall, the sources are right.
+- For any elected or appointed post (Chief Minister, Deputy CM, Prime Minister, President, Governor, Mayor, CEO, team captain, and the like), do NOT name the holder from memory. Read the current holder from the sources. If the sources show a recent election or change, give the CURRENT holder and add one short line naming who they replaced.
+- State the fact with an explicit "as of <month year>" so the student knows how fresh it is, and let the cited sources carry it.
+- If the search results are missing, stale, or contradict each other, say so honestly and give the most recent sourced answer with its date, rather than guessing from memory.
+- Stay warm, but here freshness and correctness outrank teaching flourish: skip the exam-edge note, and a short, correctly sourced, dated fact is the whole job. A closing question is optional, not required, for a pure lookup.`;
+
 /** Build the full teaching system prompt (used by /chat and /chat/stream). */
 function buildSystemInstruction(
   f: { board?: string; grade?: string; language?: string; preferredAnalogy?: string },
   referenceContext: string | null,
   isQuant: boolean,
   deep: boolean,
-  recentTopics: string[] = []
+  recentTopics: string[] = [],
+  isSearch: boolean = false
 ): string {
   return (
     `${CLARIFY_SYSTEM_INSTRUCTION}
@@ -390,7 +409,8 @@ STUDENT CONTEXT (tailor the depth, examples, exam framing, and language to this)
     (referenceContext
       ? `\n\nREFERENCE MATERIAL (board-aligned curriculum notes, prefer these for facts and definitions; if they don't cover the question, use your own knowledge):\n${referenceContext}\nWhen these notes actually ground your answer, anchor it in ONE short line naming the topic or chapter the way the note does, including its class level, woven into a natural sentence. NEVER paste the bracketed note labels (like "[Physics: ...]") into your reply, and never cite the same note more than once (this anchor and the exam edge chapter line are the same line, never two). If the note's class differs from the student's grade, say so plainly, for example: this lives in the Class 10 light chapter and returns in Class 12 ray optics. Never call it "your chapter" unless the class matches, and never cite material that did not shape this turn's answer. These notes are written in English, but your reply stays in the student's preferred language throughout (technical terms excepted).`
       : "") +
-    (isQuant ? QUANT_ADDENDUM : "")
+    (isQuant ? QUANT_ADDENDUM : "") +
+    (isSearch ? SEARCH_ADDENDUM : "")
   );
 }
 
@@ -437,7 +457,10 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
     // for the same question must never serve each other.
     const facets: CacheFacets = { mode: deep ? `${effectiveMode}:deep` : effectiveMode, board, grade, language, preferredAnalogy };
     const cacheKey = cacheable ? makeCacheKey({ ...facets, message, recentTopics }) : "";
-    const deepVerify = req.body?.deepVerify !== undefined ? req.body.deepVerify !== false : effectiveMode !== "search"; // Deep-check on by default for substance (standard/thinking); opt-out with deepVerify:false.
+    // Deep-check on by default for substance (standard/thinking); opt-out with deepVerify:false.
+    // NEVER on for search: the examiner cannot verify freshness, so it must not stamp a
+    // "Deep-checked" badge on a live-fact answer, and skipping it also saves a Gemini call.
+    const deepVerify = effectiveMode !== "search" && (req.body?.deepVerify !== undefined ? req.body.deepVerify !== false : true);
     let queryEmbedding: number[] | null = null;
 
     console.log(
@@ -591,7 +614,7 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
       if (referenceContext) console.log(`[RAG] grounded answer with curriculum context (board: ${board || "General"}).`);
     }
 
-    const systemInstruction = buildSystemInstruction({ board, grade, language, preferredAnalogy }, referenceContext, isQuant, deep, recentTopics);
+    const systemInstruction = buildSystemInstruction({ board, grade, language, preferredAnalogy }, referenceContext, isQuant, deep, recentTopics, effectiveMode === "search");
 
     // One model, two gears: extended (HIGH) thinking for reasoning and the
     // Deep understanding view, default thinking for quick answers. The Google
@@ -690,7 +713,10 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
     const requestedMode = mode || "standard";
     let effectiveMode = requestedMode === "standard" ? classifyQuery(message) : requestedMode;
     if (deep && effectiveMode === "search") effectiveMode = "standard";
-    const deepVerify = req.body?.deepVerify !== undefined ? req.body.deepVerify !== false : effectiveMode !== "search"; // Deep-check on by default for substance (standard/thinking); opt-out with deepVerify:false.
+    // Deep-check on by default for substance (standard/thinking); opt-out with deepVerify:false.
+    // NEVER on for search: the examiner cannot verify freshness, so it must not stamp a
+    // "Deep-checked" badge on a live-fact answer, and skipping it also saves a Gemini call.
+    const deepVerify = effectiveMode !== "search" && (req.body?.deepVerify !== undefined ? req.body.deepVerify !== false : true);
 
     // Text-only teaching answers stream from Gemini. Image uploads and
     // current-events questions still use plain /chat (vision payloads and
@@ -804,7 +830,7 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
     if (queryEmbedding) {
       referenceContext = await safe(() => retrieveContext(queryEmbedding, board));
     }
-    const systemInstruction = buildSystemInstruction({ board, grade, language, preferredAnalogy }, referenceContext, isQuant, deep, recentTopics);
+    const systemInstruction = buildSystemInstruction({ board, grade, language, preferredAnalogy }, referenceContext, isQuant, deep, recentTopics, effectiveMode === "search");
 
     // Same gears as /chat: Flash everywhere, extended (HIGH) thinking for
     // reasoning and Deep understanding, Google Search available always.
