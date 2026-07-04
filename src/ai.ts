@@ -28,20 +28,22 @@ if (!apiKey) {
 }
 
 // ---- Model routing (branch: all_models_set_to_gemini) ----
-// ALL generation runs on Gemini with the app's one GEMINI_API_KEY:
-// - Normal teaching answers: Gemini 3.5 Flash.
-// - Reasoning (auto-routed math/derivations) and Deep understanding: Gemini
-//   3.1 Pro preview (the current top Pro tier; there is no 3.5 Pro), with a
-//   silent Flash retry if Pro fails.
-// - BOTH carry the Google Search tool ("active internet access"): Gemini 3.x
-//   bills only the searches the model actually chooses to run (5k grounded
-//   prompts/month free, then $14/1k queries), so concept answers stay
-//   search-free while factual/current questions can ground themselves.
+// EVERYTHING generates on Gemini 3.5 Flash with the app's one GEMINI_API_KEY.
+// Flash is the speed-optimized tier; with thinkingLevel HIGH (the API's
+// extended-thinking mode) it outperforms the older Pro previews on this app's
+// reasoning-heavy paths (numericals, derivations, the Deep understanding
+// notebook, chapter mastery) while staying faster and far cheaper. Routing:
+// - Normal teaching answers: Flash with default (dynamic) thinking.
+// - Auto-routed reasoning and Deep understanding: Flash with HIGH thinking,
+//   and one degraded LOW-thinking retry if the HIGH call fails.
+// - Every call carries the Google Search tool ("active internet access"):
+//   Gemini 3.x bills only the searches the model actually chooses to run
+//   (5k grounded prompts/month free, then $14/1k queries), so concept answers
+//   stay search-free while factual/current questions ground themselves.
 // The old OpenAI-compatible open-source brain (MiniMax on NIM) was removed on
 // this branch after blind fluency judging found its Hinglish unfit; see
 // scripts/bakeoff-out/ for the evidence trail.
 const NORMAL_MODEL = "gemini-3.5-flash";
-const REASONING_MODEL = "gemini-3.1-pro-preview";
 
 /**
  * Stream deltas from Gemini (generateContentStream). Yields each text delta;
@@ -577,12 +579,13 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
 
     const systemInstruction = buildSystemInstruction({ board, grade, language, preferredAnalogy }, referenceContext, isQuant, deep, recentTopics);
 
-    // Flash for normal answers; Pro for reasoning and the Deep understanding
-    // view. The Google Search tool rides on every call, so any answer can
-    // ground itself when the model decides it needs the live web.
-    let modelName = isQuant || deep ? REASONING_MODEL : NORMAL_MODEL;
+    // One model, two gears: extended (HIGH) thinking for reasoning and the
+    // Deep understanding view, default thinking for quick answers. The Google
+    // Search tool rides on every call, so any answer can ground itself when
+    // the model decides it needs the live web.
+    let modelName = NORMAL_MODEL;
     const config: any = { systemInstruction, temperature, tools: [{ googleSearch: {} }] };
-    if (modelName === REASONING_MODEL) config.thinkingConfig = { thinkingLevel: "HIGH" };
+    if (isQuant || deep) config.thinkingConfig = { thinkingLevel: "HIGH" };
 
     const contents: any[] = [];
     if (Array.isArray(history)) {
@@ -604,11 +607,11 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
       console.log(`[${geminiLabel}] end - ${secs(gemT0)} (model=${modelName})`);
     } catch (apiError: any) {
       console.warn(`[${geminiLabel}] failed - ${secs(gemT0)} (model=${modelName}): ${apiError.message}`);
-      if (modelName === REASONING_MODEL) {
-        // Silent full-generation retry: pro-preview failure re-generates on flash.
-        modelName = NORMAL_MODEL;
+      if (config.thinkingConfig?.thinkingLevel === "HIGH") {
+        // Degraded silent retry: one more full generation at LOW thinking, so
+        // a hiccup on the extended-thinking path still returns an answer.
         gemT0 = Date.now();
-        console.log(`[${geminiLabel}] retry start (model=${modelName}, full re-generation after pro-preview failure)`);
+        console.log(`[${geminiLabel}] retry start (model=${modelName}, LOW thinking after HIGH-thinking failure)`);
         response = await ai.models.generateContent({
           model: modelName,
           contents,
@@ -789,11 +792,11 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
     }
     const systemInstruction = buildSystemInstruction({ board, grade, language, preferredAnalogy }, referenceContext, isQuant, deep, recentTopics);
 
-    // Flash for normal answers, Pro for reasoning and Deep understanding,
-    // Google Search available to both (same routing as /chat).
-    const modelName = isQuant || deep ? REASONING_MODEL : NORMAL_MODEL;
+    // Same gears as /chat: Flash everywhere, extended (HIGH) thinking for
+    // reasoning and Deep understanding, Google Search available always.
+    const modelName = NORMAL_MODEL;
     const config: any = { systemInstruction, temperature, tools: [{ googleSearch: {} }] };
-    if (modelName === REASONING_MODEL) config.thinkingConfig = { thinkingLevel: "HIGH" };
+    if (isQuant || deep) config.thinkingConfig = { thinkingLevel: "HIGH" };
     const contents: any[] = [];
     if (Array.isArray(history)) {
       for (const h of history) contents.push({ role: h.role === "user" ? "user" : "model", parts: [{ text: h.text }] });

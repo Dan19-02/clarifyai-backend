@@ -21,6 +21,7 @@ import type { Request, Response } from "express";
 import crypto from "crypto";
 import { requireAuth } from "./auth.js";
 import { ai, apiKey } from "./gemini.js";
+import { ThinkingLevel } from "@google/genai";
 import { rateLimit } from "./ai.js";
 import {
   pool,
@@ -402,7 +403,9 @@ notebookRouter.post("/notebook/notes", requireAuth, async (req: Request, res: Re
       const resp = await ai.models.generateContent({
         model: "gemini-3.5-flash",
         contents: [{ role: "user", parts: [{ text: userContent }] }],
-        config: { systemInstruction: system, temperature: 0.4 },
+        // Extended thinking: revision sheets are a synthesis task (dedupe,
+        // structure, marks-focus), which benefits from the HIGH gear.
+        config: { systemInstruction: system, temperature: 0.4, thinkingConfig: { thinkingLevel: ThinkingLevel.HIGH } },
       });
       const text = resp.text || null;
       console.log(`[GEMINI_NOTES] end - ${((Date.now() - t0) / 1000).toFixed(1)}s (${text ? text.length + " chars" : "EMPTY"})`);
