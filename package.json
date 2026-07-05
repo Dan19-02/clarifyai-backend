@@ -13,13 +13,14 @@
   },
   "dependencies": {
     "@google/genai": "^2.10.0",
+    "axios": "^1.6.0",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
     "dotenv": "^17.4.2",
     "express": "^5.2.1",
+    "google-auth-library": "^10.9.0",
     "jsonwebtoken": "^9.0.3",
     "pg": "^8.22.0",
-    "axios": "^1.6.0",
     "ws": "^8.21.0"
   },
   "devDependencies": {

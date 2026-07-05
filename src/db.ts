@@ -131,7 +131,10 @@ export const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS users (
   id SERIAL PRIMARY KEY,
   email TEXT UNIQUE NOT NULL,
-  password_hash TEXT NOT NULL,
+  -- Nullable: accounts created via "Continue with Google" have no password and
+  -- are matched by google_sub (Google's stable per-user id) instead.
+  password_hash TEXT,
+  google_sub TEXT UNIQUE,
   name TEXT NOT NULL DEFAULT 'Student',
   board TEXT NOT NULL DEFAULT 'CBSE',
   grade TEXT NOT NULL DEFAULT '11th Grade',
@@ -267,6 +270,11 @@ export async function runMigrations(q: Queryable = pool): Promise<void> {
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS conversation_id TEXT`,
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachments JSONB NOT NULL DEFAULT '[]'::jsonb`,
     `ALTER TABLE explanation_cache ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT NULL DEFAULT FALSE`,
+    // Google sign-in: link accounts by Google's stable subject id, and let
+    // Google-only accounts have no password. Runs once against existing DBs.
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub TEXT`,
+    `ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL`,
+    `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_google_sub ON users(google_sub) WHERE google_sub IS NOT NULL`,
     // Billing columns for accounts created before subscriptions shipped.
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS plan TEXT NOT NULL DEFAULT 'trial'`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_ends_at TIMESTAMPTZ`,
@@ -353,6 +361,62 @@ export async function getUserByEmail(q: Queryable, email: string) {
 export async function getUserById(q: Queryable, id: number) {
   const { rows } = await q.query(`SELECT * FROM users WHERE id = $1`, [id]);
   return rows[0] || null;
+}
+
+// ---- Google sign-in ----
+
+export async function getUserByGoogleSub(q: Queryable, sub: string) {
+  const { rows } = await q.query(`SELECT * FROM users WHERE google_sub = $1`, [sub]);
+  return rows[0] || null;
+}
+
+/** Link a Google identity to an existing (email/password) account. */
+export async function linkGoogleSub(q: Queryable, id: number, sub: string) {
+  const { rows } = await q.query(
+    `UPDATE users SET google_sub = $2, updated_at = now() WHERE id = $1 RETURNING *`,
+    [id, sub]
+  );
+  return rows[0] || null;
+}
+
+export interface NewGoogleUser {
+  email: string;
+  googleSub: string;
+  name: string;
+}
+
+/** Create an account from a verified Google identity (no password). */
+export async function createGoogleUser(q: Queryable, u: NewGoogleUser) {
+  const trialEndsAt = new Date(Date.now() + SIGNUP_TRIAL_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  const { rows } = await q.query(
+    `INSERT INTO users (email, password_hash, google_sub, name, board, grade, language, preferred_analogy, exam_goals, confidence_level, chapters, plan, trial_ends_at)
+     VALUES ($1, NULL, $2, $3, 'CBSE', '11th Grade', 'Hinglish', 'Daily Life', '', 3, $4, 'trial', $5)
+     RETURNING *`,
+    [u.email.toLowerCase(), u.googleSub, u.name || "Student", JSON.stringify(DEFAULT_CHAPTERS), trialEndsAt]
+  );
+  return rows[0];
+}
+
+/**
+ * Resolve a verified Google identity to a user row, creating or linking as
+ * needed: match by google_sub first, then adopt an existing same-email account
+ * (linking the two), otherwise create a fresh Google-only account.
+ */
+export async function findOrCreateGoogleUser(
+  q: Queryable,
+  g: { sub: string; email: string; name: string }
+) {
+  const bySub = await getUserByGoogleSub(q, g.sub);
+  if (bySub) return bySub;
+
+  const byEmail = await getUserByEmail(q, g.email);
+  if (byEmail) {
+    // Existing password account signing in with Google for the first time:
+    // link them so both paths reach the same study log.
+    return byEmail.google_sub ? byEmail : await linkGoogleSub(q, byEmail.id, g.sub);
+  }
+
+  return createGoogleUser(q, { email: g.email, googleSub: g.sub, name: g.name });
 }
 
 export interface ProfileUpdate {

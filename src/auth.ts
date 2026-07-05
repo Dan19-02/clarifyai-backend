@@ -10,11 +10,13 @@ import { Router } from "express";
 import type { Request, Response, NextFunction } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
+import { OAuth2Client } from "google-auth-library";
 import {
   pool,
   createUser,
   getUserByEmail,
   getUserById,
+  findOrCreateGoogleUser,
   updateUser,
   getMessages,
   addMessage,
@@ -45,6 +47,16 @@ const TOKEN_TTL = "30d";
 
 if (!process.env.JWT_SECRET) {
   console.warn("[Auth] JWT_SECRET not set, using an insecure dev secret. Set JWT_SECRET before deploying.");
+}
+
+// Google Identity: the frontend sends the ID token from "Continue with Google";
+// we verify it locally against this client id (audience) using Google's cached
+// public keys. The client SECRET is not needed for the ID-token flow.
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
+const googleClient = new OAuth2Client(GOOGLE_CLIENT_ID);
+
+if (!GOOGLE_CLIENT_ID) {
+  console.warn("[Auth] GOOGLE_CLIENT_ID not set: 'Continue with Google' is disabled until it is configured.");
 }
 
 export function signToken(userId: number, email: string): string {
@@ -135,6 +147,11 @@ authRouter.post("/auth/login", async (req: Request, res: Response) => {
       return res.status(400).json({ error: "Email and password are required." });
     }
     const row = await getUserByEmail(pool, email);
+    // A Google-only account has no password: tell the student to use the
+    // Google button rather than a misleading "incorrect password".
+    if (row && !row.password_hash) {
+      return res.status(401).json({ error: "This account uses Google sign in. Tap Continue with Google." });
+    }
     if (!row || !(await bcrypt.compare(String(password), row.password_hash))) {
       return res.status(401).json({ error: "Incorrect email or password." });
     }
@@ -143,6 +160,51 @@ authRouter.post("/auth/login", async (req: Request, res: Response) => {
   } catch (err) {
     console.error("Login error:", err);
     res.status(500).json({ error: "Could not sign you in. Please try again." });
+  }
+});
+
+// --- Continue with Google ---
+// The frontend's Google Identity button hands us the credential (an ID token
+// JWT). We verify it, then find or create the matching account and return our
+// own session token, exactly like email/password login.
+authRouter.post("/auth/google", async (req: Request, res: Response) => {
+  try {
+    if (!GOOGLE_CLIENT_ID) {
+      return res.status(503).json({ error: "Google sign in is not configured on this server yet." });
+    }
+    const credential = req.body?.credential;
+    if (!credential || typeof credential !== "string") {
+      return res.status(400).json({ error: "Missing Google credential." });
+    }
+
+    let payload;
+    try {
+      const ticket = await googleClient.verifyIdToken({ idToken: credential, audience: GOOGLE_CLIENT_ID });
+      payload = ticket.getPayload();
+    } catch {
+      return res.status(401).json({ error: "Could not verify your Google sign in. Please try again." });
+    }
+
+    // A valid, verified email is required to key the account.
+    if (!payload?.sub || !payload.email || payload.email_verified === false) {
+      return res.status(401).json({ error: "Your Google account did not return a verified email." });
+    }
+
+    const row = await findOrCreateGoogleUser(pool, {
+      sub: payload.sub,
+      email: payload.email,
+      name: (payload.name || payload.given_name || "Student").trim(),
+    });
+
+    const token = signToken(row.id, row.email);
+    res.json({ token, user: await accountPayload(row) });
+  } catch (err: any) {
+    // Unique-violation safety net (concurrent first sign-ins for one identity).
+    if (err?.code === "23505") {
+      return res.status(409).json({ error: "That account is being set up. Please try again." });
+    }
+    console.error("Google auth error:", err);
+    res.status(500).json({ error: "Could not sign you in with Google. Please try again." });
   }
 });
 
