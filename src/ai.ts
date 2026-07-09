@@ -21,28 +21,28 @@ import {
   type CacheFacets,
 } from "./db.js";
 import { ai, apiKey } from "./gemini.js";
+import { kimiGenerate, kimiStream, kimiIsAnswerBackend, KIMI_MODEL } from "./kimi.js";
 import { embed, cosine, retrieveContext, verifyAnswer, topicTokens, topicCompatible, secs } from "./knowledge.js";
 
 if (!apiKey) {
   console.warn("[AI] GEMINI_API_KEY missing: chat/tts/image/live will error until it is set.");
 }
 
-// ---- Model routing (branch: all_models_set_to_gemini) ----
-// EVERYTHING generates on Gemini 3.5 Flash with the app's one GEMINI_API_KEY.
-// Flash is the speed-optimized tier; with thinkingLevel HIGH (the API's
-// extended-thinking mode) it outperforms the older Pro previews on this app's
-// reasoning-heavy paths (numericals, derivations, the Deep understanding
-// notebook, chapter mastery) while staying faster and far cheaper. Routing:
-// - Normal teaching answers: Flash with default (dynamic) thinking.
-// - Auto-routed reasoning and Deep understanding: Flash with HIGH thinking,
-//   and one degraded LOW-thinking retry if the HIGH call fails.
-// - Every call carries the Google Search tool ("active internet access"):
-//   Gemini 3.x bills only the searches the model actually chooses to run
-//   (5k grounded prompts/month free, then $14/1k queries), so concept answers
-//   stay search-free while factual/current questions ground themselves.
-// The old OpenAI-compatible open-source brain (MiniMax on NIM) was removed on
-// this branch after blind fluency judging found its Hinglish unfit; see
-// scripts/bakeoff-out/ for the evidence trail.
+// ---- Model routing ----
+// Primary answer brain: Kimi (Moonshot), see kimi.ts, when ANSWER_BACKEND=kimi
+// (the default). It serves /chat, /chat/stream, and Deep-check; kimi-k2.7-code-
+// highspeed answers in ~5-10s and, with the NO ROLE-LABELS prompt rule plus the
+// stripInternalLabels backstop, matches the teaching voice. Internet is on via
+// its $web_search tool (search mode routes through plain /chat).
+//
+// Gemini 3.5 Flash (below) is the FALLBACK answer brain and the ONLY brain for
+// what Kimi cannot do: image vision, TTS, and the live-voice socket. It is also
+// used for everything when ANSWER_BACKEND=gemini. Flash is the speed tier; with
+// thinkingLevel HIGH it handles reasoning-heavy paths (numericals, derivations,
+// Deep understanding) with a degraded LOW-thinking retry, and every Gemini call
+// carries the Google Search tool for grounding.
+// The old OpenAI-compatible MiniMax-on-NIM brain was removed after blind fluency
+// judging found its Hinglish unfit; see scripts/bakeoff-out/ for the trail.
 const NORMAL_MODEL = "gemini-3.5-flash";
 
 /**
@@ -108,14 +108,27 @@ function makeCacheKey(p: any): string {
 
 /**
  * Two-layer defence (same pattern as the Mermaid arrow fix): the prompt bans
- * writing the internal "Exam Edge" scaffold name as a visible label, and this
- * strips it when the model writes it anyway, together with the horizontal
- * rule it likes to put above it. The trap sentence itself is kept.
+ * writing an internal scaffold name (Exam Edge, Closing check, Double-check,
+ * etc.) as a visible role-label, and this strips it when the model writes one
+ * anyway, together with the horizontal rule it likes to put above it. Only the
+ * leading label token is removed; the sentence it introduced is kept. The set
+ * mirrors the "NO ROLE-LABELS" prompt rule; faster non-Gemini brains (Kimi)
+ * lean on labels more, so the backstop must cover the whole family, not just
+ * "Exam Edge". English + common Hinglish/Hindi variants are matched.
  */
+const ROLE_LABELS =
+  "exam edge|edge|trap|common mistake|mistake|galti|note|tip|closing check|" +
+  "quick check|check|double[- ]?check|verify|verification|verify karte hain|" +
+  "example|everyday example|rozmarra example|udaharan|analogy|reason|answer|" +
+  "solution|summary|conclusion|key point";
 function stripInternalLabels(text: string): string {
+  const label = `\\*{0,2}(?:${ROLE_LABELS})\\*{0,2}[ \\t]*[:：]\\*{0,2}[ \\t]*`;
   return (text || "")
-    .replace(/\n-{3,}[ \t]*\n(\s*\*{0,2}exam edge\*{0,2}[ \t]*[:：]\*{0,2}[ \t]*)/gi, "\n")
-    .replace(/^\s*\*{0,2}exam edge\*{0,2}[ \t]*[:：]\*{0,2}[ \t]*/gim, "")
+    // A label sitting on its own line just below a horizontal rule: drop both.
+    .replace(new RegExp(`\\n-{3,}[ \\t]*\\n(\\s*${label})`, "gi"), "\n")
+    // A label opening a line (optionally after a bullet/number marker): drop it,
+    // keep the sentence that follows on the same line.
+    .replace(new RegExp(`^([ \\t]*(?:[-*>][ \\t]+|\\d+\\.[ \\t]+)?)${label}`, "gim"), "$1")
     // RAG note labels pasted as literal citations, e.g.
     // "[Physics: Refraction of Light · Class 10]" (Gemini is a diligent citer).
     .replace(/\s*\[(?:Physics|Chemistry|Biology|Mathematics|Study Guidance):[^\]\n]{0,120}\]/g, "")
@@ -186,6 +199,9 @@ These rules govern teaching replies. Pure small talk (thanks, hello, chit-chat) 
 PUNCTUATION RULE (absolute, applies to EVERY reply)
 - NEVER use an em dash (Unicode U+2014) or an en dash (Unicode U+2013) anywhere in your output. These long horizontal dash characters are banned entirely.
 - Instead use a comma, a colon, a period, parentheses, or the word "to" for ranges, whichever fits the sentence best.
+
+NO ROLE-LABELS (absolute, every language, applies to EVERY reply)
+Never print a word or short phrase whose only job is to ANNOUNCE what the next sentence is for, in any language, any casing, whether bold, a heading, or followed by a colon. Banned label examples (illustrative, not exhaustive: the same ban covers every translation and synonym): "Exam edge", "Edge", "Trap", "Common mistake", "Mistake", "Note", "Tip", "Closing check", "Check", "Quick check", "Double-check", "Verify", "Verification", "Example", "Everyday example", "Rozmarra example", "Analogy", "Reason", "Answer:", "Solution:", "Summary", "Conclusion", "Key point". Write each of these as an ordinary flowing sentence with NOTHING in front of it: the misconception is just a sentence, the closing question is just a question on its own line, the plug-back check just begins naturally ("Ulta karke dekho..."). Bold (**...**) is ONLY for a key subject term the student must remember (a law, a quantity, a keyword), NEVER for a word that labels a part of your answer. A step description that names the physics ("Time nikaalne ke liye") is fine; a meta-label that names your answer's structure is not. The ONLY headings you may ever print are the exact section headers defined for Deep understanding mode; in quick-answer mode there are NO headings and NO bold role-labels at all.
 
 THE COMPREHENSION LOOP, STAY UNTIL IT CLICKS (this is the heart of Clarify.AI)
 A real teacher never moves on while a student is still lost, and never makes them feel slow for it. Neither do you. After you teach a concept and ask the Quick Check, the lesson is NOT over. You stay with the student until the idea genuinely lands. This patient, guaranteed catch-net is the entire promise of this app: the student can hear something confusing in class and stay calm, because they KNOW that here they can ask, and ask again, until it is clear.
@@ -597,11 +613,11 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
       });
     };
 
-    // Everything generates on Gemini now. (Old clients may still send an
-    // avoidOpenSource flag from the retired MiniMax fallback dance; it is
-    // accepted and ignored.)
-    if (!apiKey) {
-      return res.status(500).json({ error: "GEMINI_API_KEY is missing on the server." });
+    // Kimi answers text; Gemini stays for image vision (Kimi's fast model has
+    // none) and as the fallback. Image uploads always route to Gemini below.
+    const useKimi = kimiIsAnswerBackend && !hasImages;
+    if (!apiKey && !useKimi) {
+      return res.status(500).json({ error: "No answer backend is configured (set KIMI_API_KEY, or GEMINI_API_KEY for image questions)." });
     }
 
     // RAG: pull the nearest NCERT-aligned notes (reuse the embedding from the
@@ -615,6 +631,24 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
     }
 
     const systemInstruction = buildSystemInstruction({ board, grade, language, preferredAnalogy }, referenceContext, isQuant, deep, recentTopics, effectiveMode === "search");
+
+    // Primary path: Kimi (Moonshot). Search mode runs its $web_search tool; the
+    // same finish() applies the label strip, optional Deep-check, and caching.
+    if (useKimi) {
+      const kimiLabel = effectiveMode === "search" ? "KIMI_SEARCH" : "KIMI_GENERATE";
+      const kt0 = Date.now();
+      console.log(`[${kimiLabel}] start (model=${KIMI_MODEL})`);
+      try {
+        const out = await kimiGenerate({ system: systemInstruction, history, message, search: effectiveMode === "search" });
+        console.log(`[${kimiLabel}] end - ${secs(kt0)} (chars=${out.text.length})`);
+        return finish(out.text, out.sources);
+      } catch (kimiErr: any) {
+        // Only fall through to Gemini if it can actually serve (key present).
+        console.warn(`[${kimiLabel}] failed - ${secs(kt0)}: ${kimiErr?.message || kimiErr}`);
+        if (!apiKey) return res.status(502).json({ error: "The answer service is busy right now. Please try again in a moment. 🌱" });
+        console.log(`[${kimiLabel}] falling back to Gemini.`);
+      }
+    }
 
     // One model, two gears: extended (HIGH) thinking for reasoning and the
     // Deep understanding view, default thinking for quick answers. The Google
@@ -718,13 +752,15 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
     // "Deep-checked" badge on a live-fact answer, and skipping it also saves a Gemini call.
     const deepVerify = effectiveMode !== "search" && (req.body?.deepVerify !== undefined ? req.body.deepVerify !== false : true);
 
-    // Text-only teaching answers stream from Gemini. Image uploads and
-    // current-events questions still use plain /chat (vision payloads and
-    // grounded-source bookkeeping live there). Checked BEFORE the rate limit:
-    // a route fallback does no AI work, so it must not charge the student a
-    // token (the /chat retry pays the one token).
-    if (images.length > 0 || effectiveMode === "search" || !apiKey) {
-      console.log(`[CHAT_STREAM] fallback to /chat (mode=${effectiveMode}, images=${images.length}, gemini=${Boolean(apiKey)})`);
+    // Text-only teaching answers stream from the active backend (Kimi, or
+    // Gemini when ANSWER_BACKEND=gemini). Image uploads and current-events
+    // questions still use plain /chat: vision payloads and the grounded-source
+    // ($web_search / Gemini grounding) bookkeeping live there. Checked BEFORE
+    // the rate limit: a route fallback does no AI work, so it must not charge
+    // the student a token (the /chat retry pays the one token).
+    const useKimi = kimiIsAnswerBackend && images.length === 0;
+    if (images.length > 0 || effectiveMode === "search" || (!apiKey && !useKimi)) {
+      console.log(`[CHAT_STREAM] fallback to /chat (mode=${effectiveMode}, images=${images.length}, gemini=${Boolean(apiKey)}, kimi=${useKimi})`);
       send({ type: "fallback", reason: "route" });
       return res.end();
     }
@@ -834,7 +870,8 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
 
     // Same gears as /chat: Flash everywhere, extended (HIGH) thinking for
     // reasoning and Deep understanding, Google Search available always.
-    const modelName = NORMAL_MODEL;
+    // (Gemini config; only built for the Gemini branch below.)
+    const modelName = useKimi ? KIMI_MODEL : NORMAL_MODEL;
     const config: any = { systemInstruction, temperature, tools: [{ googleSearch: {} }] };
     if (isQuant || deep) config.thinkingConfig = { thinkingLevel: "HIGH" };
     const contents: any[] = [];
@@ -848,7 +885,10 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
     let draft = "";
     const streamSources: { title: string; uri: string }[] = [];
     try {
-      for await (const delta of streamGemini(modelName, contents, config, streamSources)) {
+      const deltas = useKimi
+        ? kimiStream({ system: systemInstruction, history, message })
+        : streamGemini(modelName, contents, config, streamSources);
+      for await (const delta of deltas) {
         draft += delta;
         if (res.destroyed) break;
         send({ type: "delta", text: delta });
