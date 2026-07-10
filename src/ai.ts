@@ -10,7 +10,7 @@ import crypto from "crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { Modality } from "@google/genai";
 import { requireAuth, userIdFromToken } from "./auth.js";
-import { meterNewQuestionByUserId, paywallMessage } from "./subscription.js";
+import { meterNewQuestionByUserId, refundNewQuestionByUserId, paywallMessage } from "./subscription.js";
 import {
   pool,
   cacheGetByKey,
@@ -475,6 +475,11 @@ export const aiRouter = Router();
 
 aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
   const chatT0 = Date.now();
+  // Armed once a credit is charged; the catch below can then return it if the
+  // generation dies before an answer is produced. Assigned inside the try
+  // (it needs uid/message), declared here so the catch can reach it.
+  let refundOnFailure = false;
+  let refundCharge: () => Promise<void> = async () => {};
   try {
     const { message, history, mode, board, grade, language, preferredAnalogy } = req.body;
     const uid = (req as any).userId as number;
@@ -488,6 +493,22 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
       ? req.body.images.filter((im: any) => im && im.data && im.mimeType).slice(0, 6)
       : [];
     const hasImages = images.length > 0;
+
+    // A blank send (empty string OR whitespace) gets a warm nudge before any
+    // metering or model call: previously "" slipped through, threw upstream,
+    // and cost the student a credit plus a scary 500.
+    if (!String(message || "").trim() && !hasImages) {
+      return res.json({
+        text: "Likha kuch nahi aaya! Type the doubt exactly as it is in your head, half sentence bhi chalega. 🌱",
+        sources: [],
+      });
+    }
+    // And a message far beyond any real doubt gets a kind cap, not a timeout.
+    if (typeof message === "string" && message.length > 20_000) {
+      return res.status(400).json({
+        error: "That message is longer than the teacher can hold at once. Ask the one doubt that matters most first, then the next. 🌱",
+      });
+    }
 
     // Auto-route every question (the mode toggles are gone from the UI; old
     // clients that still send an explicit mode are honoured). A "deep" request
@@ -531,6 +552,16 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
     // counts, because the student did ask a fresh question and got an answer.
     const isNewQuestion =
       (!Array.isArray(history) || history.length === 0) && !deep && (Boolean((message || "").trim()) || hasImages);
+    // When a metered question dies before an answer is produced, the credit
+    // goes back: a student must never pay for an answer that never arrived.
+    // (Also covers the stream->/chat paired retry: the retry passes the meter
+    // free, and a refund here returns the credit its stream attempt spent.)
+    refundCharge = async () => {
+      if (!refundOnFailure) return;
+      refundOnFailure = false;
+      await safe(() => refundNewQuestionByUserId(pool, uid, message || ""));
+      console.log("[CHAT] refunded 1 credit (generation failed before an answer)");
+    };
     if (isNewQuestion) {
       const meter = await meterNewQuestionByUserId(pool, uid, message || "");
       if (!meter.ok) {
@@ -541,6 +572,7 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
           subscription: meter.entitlement,
         });
       }
+      refundOnFailure = true;
     }
 
     // Serve a cache hit honestly under Deep-check: a hit that never went
@@ -621,6 +653,9 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
     }
 
     const finish = async (text: string, sources: CachedAnswer["sources"]) => {
+      // An answer exists: the charge is now honestly consumed, so a late
+      // failure (cache write, verification hiccup) must not refund it.
+      refundOnFailure = false;
       let finalText = stripInternalLabels(text);
       let verified = false;
       if (deepVerify) {
@@ -658,7 +693,10 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
     // none) and as the fallback. Image uploads always route to Gemini below.
     const useKimi = kimiIsAnswerBackend && !hasImages;
     if (!apiKey && !useKimi) {
-      return res.status(500).json({ error: "No answer backend is configured (set KIMI_API_KEY, or GEMINI_API_KEY for image questions)." });
+      await refundCharge();
+      return res.status(500).json({
+        error: "The teacher cannot take this kind of question right now. Your question was not counted; please try again a little later. 🌱",
+      });
     }
 
     // RAG: pull the nearest NCERT-aligned notes (reuse the embedding from the
@@ -686,7 +724,10 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
       } catch (kimiErr: any) {
         // Only fall through to Gemini if it can actually serve (key present).
         console.warn(`[${kimiLabel}] failed - ${secs(kt0)}: ${kimiErr?.message || kimiErr}`);
-        if (!apiKey) return res.status(502).json({ error: "The answer service is busy right now. Please try again in a moment. 🌱" });
+        if (!apiKey) {
+          await refundCharge();
+          return res.status(502).json({ error: "The answer service is busy right now. Your question was not counted; please try again in a moment. 🌱" });
+        }
         console.log(`[${kimiLabel}] falling back to Gemini.`);
       }
     }
@@ -748,7 +789,10 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
   } catch (error: any) {
     console.warn(`[CHAT] total - ${secs(chatT0)} (FAILED: ${error?.message || error})`);
     console.error("Chat API error:", error);
-    res.status(500).json({ error: error.message || "An error occurred during content generation." });
+    await refundCharge();
+    res.status(500).json({
+      error: "The teacher hit a snag writing this answer. Your question was not counted, so please ask it once more. 🌱",
+    });
   }
 });
 
@@ -983,7 +1027,7 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
     res.end();
   } catch (error: any) {
     console.warn(`[CHAT_STREAM] total - ${secs(chatT0)} (FAILED: ${error?.message || error})`);
-    send({ type: "error", error: error?.message || "An error occurred during content generation." });
+    send({ type: "error", error: "The teacher hit a snag writing this answer. One moment, trying again... 🌱" });
     res.end();
   }
 });
@@ -999,6 +1043,11 @@ aiRouter.post("/chat/verify", requireAuth, async (req: Request, res: Response) =
     if (!rateLimit(`${uid}:chat`, 30)) {
       return res.status(429).json({ error: "You're sending requests very fast. Take a breath and try again in a moment. 🌱" });
     }
+    // Deep-check re-reads one answer, not a book: cap the body so an
+    // oversized payload cannot pin the examiner for minutes.
+    if (typeof req.body?.text === "string" && req.body.text.length > 40_000) {
+      return res.status(400).json({ error: "That is too much text for one Deep-check. Check the answer in smaller pieces. 🌱" });
+    }
     const question = typeof req.body?.question === "string" ? req.body.question : "";
     const text = typeof req.body?.text === "string" ? req.body.text : "";
     if (!text.trim()) return res.status(400).json({ error: "There is no answer text to check." });
@@ -1006,7 +1055,7 @@ aiRouter.post("/chat/verify", requireAuth, async (req: Request, res: Response) =
     res.json({ text: v.text, verification: v.verified ? "passed" : "unavailable" });
   } catch (error: any) {
     console.error("Verify API error:", error);
-    res.status(500).json({ error: error.message || "Deep-check failed." });
+    res.status(500).json({ error: "Deep-check could not finish this time. The answer is unchanged; please tap it again in a moment. 🌱" });
   }
 });
 
@@ -1076,10 +1125,10 @@ aiRouter.post("/tts", requireAuth, async (req: Request, res: Response) => {
         console.warn(`[GEMINI_TTS] ${model} failed: ${e?.message}`);
       }
     }
-    res.status(502).json({ error: lastErr?.message || "TTS generation failed." });
+    res.status(502).json({ error: "Listen could not start right now. Please try again in a little while. 🌱" });
   } catch (error: any) {
     console.error("TTS API error:", error);
-    res.status(500).json({ error: error.message || "TTS generation failed." });
+    res.status(500).json({ error: "Listen could not start right now. Please try again in a little while. 🌱" });
   }
 });
 
@@ -1134,7 +1183,7 @@ Encourage their thinking and efforts! Keep explanations simple, friendly, and ea
             });
             clientWs.send(JSON.stringify({ type: "ready", message: "Clarify.AI is listening! Start speaking..." }));
           } catch (err: any) {
-            clientWs.send(JSON.stringify({ type: "error", error: "Failed to connect to Live API: " + err.message }));
+            clientWs.send(JSON.stringify({ type: "error", error: "Voice class could not connect right now. Please try again in a bit. 🌱" }));
           }
           return;
         }
@@ -1142,7 +1191,7 @@ Encourage their thinking and efforts! Keep explanations simple, friendly, and ea
           await liveSession.sendRealtimeInput({ audio: { data: msg.audio, mimeType: "audio/pcm;rate=16000" } });
         }
       } catch (err: any) {
-        clientWs.send(JSON.stringify({ type: "error", error: err.message }));
+        clientWs.send(JSON.stringify({ type: "error", error: "Voice class hit a snag. Please try again in a bit. 🌱" }));
       }
     });
 

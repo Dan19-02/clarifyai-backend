@@ -223,6 +223,19 @@ notebookRouter.post("/notebook/entries", requireAuth, async (req: Request, res: 
     const row = await getUserById(pool, uid);
     if (!row) return res.status(404).json({ error: "User not found." });
 
+    // A double-tap on Save must not file the same lines twice: if the exact
+    // text from the same message is already saved, hand back the existing
+    // point instead of inserting a twin.
+    const dupe = await pool.query(
+      `SELECT id FROM notebook_entries
+       WHERE user_id = $1 AND text = $2 AND COALESCE(message_id, '') = COALESCE($3, '')
+       LIMIT 1`,
+      [uid, text, typeof req.body?.messageId === "string" ? req.body.messageId.slice(0, 80) : null]
+    );
+    if (dupe.rows[0]?.id) {
+      return res.status(200).json({ ok: true, id: dupe.rows[0].id, duplicate: true });
+    }
+
     const entry = {
       id: newEntryId(),
       userId: uid,

@@ -16,7 +16,7 @@
  * all free, so being re-taught is never penalised. See meterNewQuestion.
  */
 import crypto from "crypto";
-import { type Queryable, getUserById, getUsage, chargeUsage } from "./db.js";
+import { type Queryable, getUserById, getUsage, chargeUsage, refundUsage } from "./db.js";
 
 export type PlanId = "trial" | "starter" | "regular" | "unlimited";
 
@@ -231,6 +231,9 @@ function chargedRecently(userId: number, message: string): boolean {
   const exp = recentlyCharged.get(dedupKey(userId, message));
   return Boolean(exp && exp > Date.now());
 }
+function unmarkCharged(userId: number, message: string): void {
+  recentlyCharged.delete(dedupKey(userId, message));
+}
 function markCharged(userId: number, message: string): void {
   const now = Date.now();
   recentlyCharged.set(dedupKey(userId, message), now + DEDUP_TTL_MS);
@@ -255,17 +258,44 @@ export async function meterNewQuestion(q: Queryable, row: any, message: string):
     return { ok: true, entitlement: await getEntitlement(q, row) };
   }
 
-  const ent = await getEntitlement(q, row);
-  if (!ent.active) return { ok: false, reason: "no_access", entitlement: ent };
-
-  // chargeUsage enforces the limit inside one atomic statement, so concurrent
-  // requests can never overshoot the quota between a read and an increment.
-  const newUsed = await chargeUsage(q, row.id, ent.periodKey, ent.limit);
-  if (newUsed == null) {
-    return { ok: false, reason: "quota", entitlement: resolveEntitlement(row, ent.limit ?? ent.used) };
-  }
+  // Reserve the dedup key BEFORE the first await: two concurrent identical
+  // sends (a fast double-tap) both used to read chargedRecently()=false and
+  // both charge. JS is single-threaded, so a synchronous check-then-set here
+  // makes the second tap a free paired duplicate instead of a second charge.
   if (hasText) markCharged(row.id, message);
-  return { ok: true, entitlement: resolveEntitlement(row, newUsed) };
+  try {
+    const ent = await getEntitlement(q, row);
+    if (!ent.active) {
+      if (hasText) unmarkCharged(row.id, message);
+      return { ok: false, reason: "no_access", entitlement: ent };
+    }
+
+    // chargeUsage enforces the limit inside one atomic statement, so concurrent
+    // requests can never overshoot the quota between a read and an increment.
+    const newUsed = await chargeUsage(q, row.id, ent.periodKey, ent.limit);
+    if (newUsed == null) {
+      if (hasText) unmarkCharged(row.id, message);
+      return { ok: false, reason: "quota", entitlement: resolveEntitlement(row, ent.limit ?? ent.used) };
+    }
+    return { ok: true, entitlement: resolveEntitlement(row, newUsed) };
+  } catch (err) {
+    if (hasText) unmarkCharged(row.id, message);
+    throw err;
+  }
+}
+
+/**
+ * Give the credit of a just-charged question back after the generation failed
+ * outright. Also forgets the paired-retry marker, so the student's next ask
+ * of the same question is a genuinely fresh (and again charged) question
+ * rather than a free pass on top of a refund.
+ */
+export async function refundNewQuestionByUserId(q: Queryable, userId: number, message: string): Promise<void> {
+  const row = await getUserById(q, userId);
+  if (!row) return;
+  const ent = await getEntitlement(q, row);
+  await refundUsage(q, row.id, ent.periodKey);
+  recentlyCharged.delete(dedupKey(userId, message));
 }
 
 /** Convenience for the AI routes, which only carry the user id. */

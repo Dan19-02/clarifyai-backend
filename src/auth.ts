@@ -7,6 +7,7 @@
  * (chat history) for the signed-in student.
  */
 import { Router } from "express";
+import { rateLimit } from "./ai.js";
 import type { Request, Response, NextFunction } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -89,6 +90,9 @@ export const authRouter = Router();
 // --- Sign up: collect the full student profile in one go ---
 authRouter.post("/auth/signup", async (req: Request, res: Response) => {
   try {
+    if (!rateLimit(`signup:ip:${req.ip}`, 15)) {
+      return res.status(429).json({ error: "Too many new accounts from here right now. Please try again in a minute. 🌱" });
+    }
     const {
       email,
       password,
@@ -145,6 +149,12 @@ authRouter.post("/auth/login", async (req: Request, res: Response) => {
     const { email, password } = req.body || {};
     if (!email || !password) {
       return res.status(400).json({ error: "Email and password are required." });
+    }
+    // Online brute-force brake: a human mistypes a handful of times; a script
+    // hammers. Throttle by IP and by target account.
+    const who = String(email).toLowerCase().trim();
+    if (!rateLimit(`login:ip:${req.ip}`, 20) || !rateLimit(`login:email:${who}`, 10)) {
+      return res.status(429).json({ error: "Too many tries in a row. Take a breath and try again in a minute. 🌱" });
     }
     const row = await getUserByEmail(pool, email);
     // A Google-only account has no password: tell the student to use the
