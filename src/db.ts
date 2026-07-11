@@ -253,6 +253,43 @@ CREATE TABLE IF NOT EXISTS knowledge_chunks (
   content TEXT NOT NULL,
   embedding JSONB NOT NULL
 );
+
+-- The Landing Signal (see ai.ts): whether a concept has landed for a student.
+-- comprehension_events is an append-only audit log and the honesty source of
+-- truth; concept_mastery is the derived per-concept state the UI reads. We
+-- store only DERIVED verdicts, never the student's raw answers (minors).
+CREATE TABLE IF NOT EXISTS comprehension_events (
+  id TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  conversation_id TEXT,
+  concept_key TEXT NOT NULL,
+  concept_label TEXT,
+  chapter_tag TEXT,
+  -- still_fuzzy | check_pass | check_partial | check_fail | check_echoed
+  -- | deeper | stuck | rephrase_ok | new_topic | affirmation_only | silent
+  trigger_type TEXT NOT NULL,
+  verdict TEXT NOT NULL,           -- understood | partial | not_understood | unconfirmed
+  confidence TEXT NOT NULL,        -- high | medium | low
+  source TEXT NOT NULL,            -- tap | check | inferred | self_report
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS concept_mastery (
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  concept_key TEXT NOT NULL,
+  concept_label TEXT,
+  chapter_tag TEXT,
+  -- working_on_it | practiced | landed  (never asserted silently as 'strong')
+  state TEXT NOT NULL DEFAULT 'working_on_it',
+  probed_pass_count INTEGER NOT NULL DEFAULT 0,   -- examiner-graded transfer PASSes
+  struggle_count INTEGER NOT NULL DEFAULT 0,      -- trusted negatives
+  inferred_pass_count INTEGER NOT NULL DEFAULT 0, -- behavioral (never promotes alone)
+  last_pass_at TIMESTAMPTZ,                        -- for spaced confirmation (later-day 2nd pass = landed)
+  last_verdict TEXT,
+  last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, concept_key)
+);
 `;
 
 export async function initSchema(q: Queryable = pool): Promise<void> {
@@ -286,6 +323,35 @@ export async function runMigrations(q: Queryable = pool): Promise<void> {
     // account: after this backfill, trial_ends_at is never NULL again. New
     // signups are unaffected (createUser stamps signup + 7 days explicitly).
     `UPDATE users SET trial_ends_at = now() + interval '7 days' WHERE trial_ends_at IS NULL`,
+    // Landing Signal tables, added for databases created before this feature.
+    `CREATE TABLE IF NOT EXISTS comprehension_events (
+      id TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      conversation_id TEXT,
+      concept_key TEXT NOT NULL,
+      concept_label TEXT,
+      chapter_tag TEXT,
+      trigger_type TEXT NOT NULL,
+      verdict TEXT NOT NULL,
+      confidence TEXT NOT NULL,
+      source TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`,
+    `CREATE TABLE IF NOT EXISTS concept_mastery (
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      concept_key TEXT NOT NULL,
+      concept_label TEXT,
+      chapter_tag TEXT,
+      state TEXT NOT NULL DEFAULT 'working_on_it',
+      probed_pass_count INTEGER NOT NULL DEFAULT 0,
+      struggle_count INTEGER NOT NULL DEFAULT 0,
+      inferred_pass_count INTEGER NOT NULL DEFAULT 0,
+      last_pass_at TIMESTAMPTZ,
+      last_verdict TEXT,
+      last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      PRIMARY KEY (user_id, concept_key)
+    )`,
   ]) {
     try {
       await q.query(sql);
@@ -986,5 +1052,118 @@ export async function refundUsage(q: Queryable, userId: number, periodKey: strin
     `UPDATE usage_counters SET count = CASE WHEN count > 0 THEN count - 1 ELSE 0 END
      WHERE user_id = $1 AND period_key = $2`,
     [userId, periodKey]
+  );
+}
+
+// ---- Landing Signal storage (see ai.ts recordLanding) --------------------
+
+import crypto from "crypto";
+
+export type LandingVerdict = "understood" | "partial" | "not_understood" | "unconfirmed";
+export type ConceptState = "working_on_it" | "practiced" | "landed";
+
+export interface LandingEvent {
+  userId: number;
+  conversationId: string | null;
+  conceptKey: string;
+  conceptLabel?: string | null;
+  chapterTag?: string | null;
+  triggerType: string;
+  verdict: LandingVerdict;
+  confidence: "high" | "medium" | "low";
+  source: "tap" | "check" | "inferred" | "self_report";
+}
+
+/** Append one comprehension event (the honesty audit log). Never throws into
+ *  the request path: a lost signal must never break a student's answer. */
+export async function recordComprehensionEvent(q: Queryable, e: LandingEvent): Promise<void> {
+  await q.query(
+    `INSERT INTO comprehension_events
+       (id, user_id, conversation_id, concept_key, concept_label, chapter_tag, trigger_type, verdict, confidence, source)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+    [
+      `ce-${Date.now().toString(36)}-${crypto.randomBytes(4).toString("hex")}`,
+      e.userId, e.conversationId, e.conceptKey, e.conceptLabel ?? null, e.chapterTag ?? null,
+      e.triggerType, e.verdict, e.confidence, e.source,
+    ]
+  );
+}
+
+export interface ConceptMasteryRow {
+  concept_key: string;
+  concept_label: string | null;
+  chapter_tag: string | null;
+  state: ConceptState;
+  probed_pass_count: number;
+  struggle_count: number;
+  inferred_pass_count: number;
+  last_pass_at: string | null;
+  last_verdict: string | null;
+  last_seen_at: string;
+}
+
+export async function getConceptMastery(q: Queryable, userId: number, conceptKey: string): Promise<ConceptMasteryRow | null> {
+  const { rows } = await q.query(
+    `SELECT concept_key, concept_label, chapter_tag, state, probed_pass_count, struggle_count,
+            inferred_pass_count, last_pass_at, last_verdict, last_seen_at
+       FROM concept_mastery WHERE user_id = $1 AND concept_key = $2`,
+    [userId, conceptKey]
+  );
+  return (rows[0] as ConceptMasteryRow) || null;
+}
+
+export async function listConceptMastery(q: Queryable, userId: number): Promise<ConceptMasteryRow[]> {
+  const { rows } = await q.query(
+    `SELECT concept_key, concept_label, chapter_tag, state, probed_pass_count, struggle_count,
+            inferred_pass_count, last_pass_at, last_verdict, last_seen_at
+       FROM concept_mastery WHERE user_id = $1 ORDER BY last_seen_at DESC LIMIT 500`,
+    [userId]
+  );
+  return rows as ConceptMasteryRow[];
+}
+
+/** Upsert a concept's derived state. Callers pass the already-decided new
+ *  state and the counter deltas; the honesty rules live in ai.ts. */
+export async function upsertConceptMastery(
+  q: Queryable,
+  userId: number,
+  conceptKey: string,
+  patch: {
+    conceptLabel?: string | null;
+    chapterTag?: string | null;
+    state?: ConceptState;
+    lastVerdict?: LandingVerdict;
+    incProbedPass?: number;
+    incStruggle?: number;
+    incInferredPass?: number;
+    stampPassNow?: boolean;
+  }
+): Promise<void> {
+  // Ensure the row exists, then apply deltas in one conditional UPDATE.
+  await q.query(
+    `INSERT INTO concept_mastery (user_id, concept_key, concept_label, chapter_tag)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (user_id, concept_key) DO NOTHING`,
+    [userId, conceptKey, patch.conceptLabel ?? null, patch.chapterTag ?? null]
+  );
+  await q.query(
+    `UPDATE concept_mastery SET
+       concept_label = COALESCE($3, concept_label),
+       chapter_tag = COALESCE($4, chapter_tag),
+       state = COALESCE($5, state),
+       last_verdict = COALESCE($6, last_verdict),
+       probed_pass_count = probed_pass_count + $7,
+       struggle_count = struggle_count + $8,
+       inferred_pass_count = inferred_pass_count + $9,
+       last_pass_at = CASE WHEN $10 THEN now() ELSE last_pass_at END,
+       last_seen_at = now(),
+       updated_at = now()
+     WHERE user_id = $1 AND concept_key = $2`,
+    [
+      userId, conceptKey, patch.conceptLabel ?? null, patch.chapterTag ?? null,
+      patch.state ?? null, patch.lastVerdict ?? null,
+      patch.incProbedPass ?? 0, patch.incStruggle ?? 0, patch.incInferredPass ?? 0,
+      patch.stampPassNow ? true : false,
+    ]
   );
 }

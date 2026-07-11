@@ -292,3 +292,59 @@ export async function verifyAnswer(question: string, answer: string): Promise<Ve
     return { text: answer, verified: false };
   }
 }
+
+// ---- Student check grading (the Landing Signal's only gold source) --------
+
+export type CheckGrade = "pass" | "partial" | "fail" | "skip";
+
+const GRADE_SYSTEM =
+  "You are a STRICT, skeptical examiner deciding whether an Indian school student (class 6-12) has genuinely UNDERSTOOD a concept, from their latest message, which MAY or may not be an attempt at the check you were given. You are NOT their warm tutor; do not be generous. Understanding means the student can APPLY the idea, not echo it. Output MUST be exactly one word: PASS, PARTIAL, FAIL, or SKIP.";
+
+const gradePrompt = (concept: string, check: string, studentAnswer: string) =>
+  `Concept being tested: ${concept}\n\nThe check the student was asked to answer:\n${check}\n\nThe student's answer (verbatim):\n${studentAnswer}\n\n` +
+  `Grade STRICTLY. Rules:\n` +
+  `- SKIP (not a grade) if the message is NOT an attempt at THIS check: they asked a different/new question, changed the topic, or it is small talk. Only grade a genuine attempt.\n` +
+  `- FAIL if the answer is a real attempt but wrong or blank.\n` +
+  `- FAIL if it is only thanks / affirmation ("got it", "samajh gaya", "ok", "clear") with no actual reasoning.\n` +
+  `- FAIL if it merely repeats or copies the wording of the taught concept without applying it (recognition, not understanding).\n` +
+  `- FAIL if the check was a simple yes/no or two-option pick and the student just guessed one option with NO reasoning (a coin-flip is not understanding).\n` +
+  `- PARTIAL if the instinct is right but a key step is missing, muddled, or the reasoning is incomplete.\n` +
+  `- PASS only if the student actively produced CORRECT reasoning that shows they can apply the concept to this new case.\n` +
+  `When unsure between two grades, choose the LOWER one. If it is not an attempt at this check at all, output SKIP. Output exactly one word: PASS, PARTIAL, FAIL, or SKIP.`;
+
+/** Grade a student's answer to a Quick Check. A separate skeptical pass so the
+ *  "did they understand" judgment is decoupled from the warm tutor that wrote
+ *  the reply. Returns null if grading was unavailable (fail-open to unconfirmed,
+ *  never to a false positive). */
+export async function gradeStudentCheck(
+  concept: string,
+  check: string,
+  studentAnswer: string
+): Promise<CheckGrade | null> {
+  const t0 = Date.now();
+  const parse = (raw: string): CheckGrade | null => {
+    const u = (raw || "").toUpperCase();
+    if (u.includes("SKIP")) return "skip";
+    if (u.includes("PARTIAL")) return "partial";
+    if (u.includes("PASS")) return "pass";
+    if (u.includes("FAIL")) return "fail";
+    return null;
+  };
+  try {
+    if (kimiIsAnswerBackend) {
+      const out = await kimiGenerate({ system: GRADE_SYSTEM, message: gradePrompt(concept, check, studentAnswer) });
+      console.log(`[CHECK_GRADE] end - ${secs(t0)} (${out.text.trim().slice(0, 16)})`);
+      return parse(out.text);
+    }
+    if (!apiKey) return null;
+    const r = await ai.models.generateContent({
+      model: "gemini-3.5-flash",
+      contents: [{ role: "user", parts: [{ text: gradePrompt(concept, check, studentAnswer) }] }],
+      config: { temperature: 0.0, systemInstruction: GRADE_SYSTEM },
+    });
+    return parse(r.text || "");
+  } catch (e: any) {
+    console.warn(`[CHECK_GRADE] failed - ${secs(t0)}: ${e?.message || e}`);
+    return null;
+  }
+}

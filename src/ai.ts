@@ -17,12 +17,14 @@ import {
   cacheCandidates,
   cacheUpsertFull,
   cacheMarkVerified,
+  listConceptMastery,
   type CachedAnswer,
   type CacheFacets,
 } from "./db.js";
 import { ai, apiKey } from "./gemini.js";
 import { kimiGenerate, kimiStream, kimiIsAnswerBackend, KIMI_MODEL } from "./kimi.js";
 import { embed, cosine, retrieveContext, verifyAnswer, topicTokens, topicCompatible, secs } from "./knowledge.js";
+import { parseTrailer, recordLanding } from "./landing.js";
 
 if (!apiKey) {
   console.warn("[AI] GEMINI_API_KEY missing: chat/tts/image/live will error until it is set.");
@@ -96,6 +98,15 @@ function memCacheSet(key: string, value: CachedAnswer): void {
 // text-embedding-004 paraphrases score ~0.81 and near-different concepts ~0.85,
 // so 0.90 only reuses near-identical rephrasings. Tunable via env w/ monitoring.
 const SEMANTIC_THRESHOLD = Number(process.env.SEMANTIC_THRESHOLD) || 0.9;
+
+// The Landing Signal (understanding detection) ships behind a flag, silent-first.
+// Default ON in dev so it is exercised; set LANDING_SIGNAL=off to disable.
+export const LANDING_SIGNAL_ON = process.env.LANDING_SIGNAL !== "off";
+
+// Mirror of the client's "Still fuzzy?" sentinel (frontend App.tsx STILL_CONFUSED_PROMPT).
+// An exact match is a deterministic, model-free "not understood" signal.
+export const STILL_CONFUSED_PROMPT =
+  "I still don't fully get it, can you explain that part differently, in a simpler way?";
 
 function makeCacheKey(p: any): string {
   const norm = (s: string) => (s || "").toString().toLowerCase().replace(/\s+/g, " ").trim();
@@ -438,18 +449,46 @@ CURRENT-INFORMATION MODE, this question asks for a real-world fact that can chan
 - Stay warm, but here freshness and correctness outrank teaching flourish: skip the exam-edge note, and a short, correctly sourced, dated fact is the whole job. A closing question is optional, not required, for a pure lookup.`;
 
 /** Build the full teaching system prompt (used by /chat and /chat/stream). */
+// The Landing Signal (see recordLanding + db.ts): on a follow-up turn the model
+// already judged the student silently (THE COMPREHENSION LOOP); now it appends
+// ONE machine-only marker as the ABSOLUTE LAST LINE, which the server strips at
+// the draft-then-swap exactly like the internal-label backstop, so the student
+// never sees it. It costs ~15 tokens and no extra call. Honesty is enforced on
+// the SERVER, not here: this only asks the model to REPORT, never to promote.
+const LANDING_SIGNAL_INSTRUCTION = `
+THE LANDING SIGNAL (silent, machine-only, never visible to the student, never mentioned)
+You already judge the student silently each turn. Now ALSO append, as the ABSOLUTE LAST LINE of your reply, after a blank line, ONE marker wrapped EXACTLY like this and with NOTHING after it:
+⟦CFY prev=<key|none> intent=<answers_check|deeper|stuck|new_topic|affirmation|other> echo=<0|1> new=<key> label="<short label>" chap=<chapter-slug|none> check=<transfer|recall|binary|none>⟧
+
+Fields (report honestly; UNDER-report a positive when unsure):
+- prev: the concept key you emitted as "new" on the turn the student is now reacting to; "none" if you cannot identify it. Never invent a fresh string here.
+- intent: what the student's CURRENT message is, about "prev":
+  - answers_check: they are attempting the Quick Check you posed last turn.
+  - deeper: a harder or applying question that PRESUPPOSES prev is understood ("so if the mass doubles?", "how does this work for a satellite?").
+  - stuck: confused re-ask, "but I don't get why", or a rephrase of the same doubt.
+  - new_topic: an unrelated new concept (they moved on).
+  - affirmation: only thanks/"samajh gaya"/"ok"/"theek hai" with NO substance.
+  - other: none of the above.
+- echo: 1 if their message just copies wording from the answer still on screen (recognition, not understanding), else 0.
+- new: a single-concept key for THIS answer's concept, lowercase-hyphenated, drawn from the reference material, the student's study-log topics, or the student's own words for the idea. NEVER an analogy or example (teach Newton's third law with a rocket, the key stays "newtons-third-law", not "rocket"). One concept only, never "reflection-refraction".
+- label: a short human label for "new" (e.g. "Newton's third law").
+- chap: the chapter this belongs to from the reference material or study log, slug form, else "none".
+- check: the kind of Quick Check THIS reply ends with. "transfer" = a NEW instance the student must apply the idea to (not answerable by copying the reply). "recall" = restate a fact. "binary" = yes/no or two-option. "none" = no check.
+Emit the marker on EVERY reply in quick mode. On the FIRST message of a thread there is nothing before it, so use prev=none intent=other and just tag "new"/"label"/"chap"/"check" for THIS answer. Never in Deep understanding mode. Never explain or reference it.`;
+
 function buildSystemInstruction(
   f: { board?: string; grade?: string; language?: string; preferredAnalogy?: string },
   referenceContext: string | null,
   isQuant: boolean,
   deep: boolean,
   recentTopics: string[] = [],
-  isSearch: boolean = false
+  isSearch: boolean = false,
+  landing: boolean = false
 ): string {
   return (
     `${CLARIFY_SYSTEM_INSTRUCTION}
 
-${deep ? DEEP_MODE_INSTRUCTION : QUICK_MODE_INSTRUCTION}
+${deep ? DEEP_MODE_INSTRUCTION : QUICK_MODE_INSTRUCTION}${landing && !deep ? "\n" + LANDING_SIGNAL_INSTRUCTION : ""}
 
 STUDENT CONTEXT (tailor the depth, examples, exam framing, and language to this):
 - Board/Exam Target: ${f.board || "General Study"}
@@ -656,7 +695,11 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
       // An answer exists: the charge is now honestly consumed, so a late
       // failure (cache write, verification hiccup) must not refund it.
       refundOnFailure = false;
-      let finalText = stripInternalLabels(text);
+      // Landing Signal: peel the hidden ⟦CFY⟧ marker off the raw text BEFORE
+      // anything else, so the student and the cache only ever see clean text.
+      const { trailer, cleaned } = landing ? parseTrailer(text) : { trailer: null, cleaned: text };
+      if (landing && trailer) console.log(`[LANDING] /chat intent=${trailer.intent} new=${trailer.newKey} check=${trailer.check}`);
+      let finalText = stripInternalLabels(cleaned);
       let verified = false;
       if (deepVerify) {
         const v = await verifyAnswer(message, finalText);
@@ -687,6 +730,19 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
         sources: sources || [],
         ...(deepVerify ? { verification: verified ? "passed" : "unavailable" } : {}),
       });
+      // Record understanding AFTER responding: never block or break the answer.
+      if (landing) {
+        safe(() =>
+          recordLanding({
+            q: pool,
+            userId: uid,
+            conversationId: (req.body?.conversationId as string) || null,
+            message: message || "",
+            isStillFuzzyTap: (message || "").trim() === STILL_CONFUSED_PROMPT,
+            trailer,
+          })
+        );
+      }
     };
 
     // Kimi answers text; Gemini stays for image vision (Kimi's fast model has
@@ -709,7 +765,11 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
       if (referenceContext) console.log(`[RAG] grounded answer with curriculum context (board: ${board || "General"}).`);
     }
 
-    const systemInstruction = buildSystemInstruction({ board, grade, language, preferredAnalogy }, referenceContext, isQuant, deep, recentTopics, effectiveMode === "search");
+    // Landing Signal fires on every quick-mode turn (not deep, not search). Turn
+    // 1 just tags its concept + remembers the check it poses (prev=none, no
+    // verdict); the verdicts land from the follow-ups, which are already free.
+    const landing = LANDING_SIGNAL_ON && !deep && effectiveMode !== "search";
+    const systemInstruction = buildSystemInstruction({ board, grade, language, preferredAnalogy }, referenceContext, isQuant, deep, recentTopics, effectiveMode === "search", landing);
 
     // Primary path: Kimi (Moonshot). Search mode runs its $web_search tool; the
     // same finish() applies the label strip, optional Deep-check, and caching.
@@ -951,7 +1011,8 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
     if (queryEmbedding) {
       referenceContext = await safe(() => retrieveContext(queryEmbedding, board));
     }
-    const systemInstruction = buildSystemInstruction({ board, grade, language, preferredAnalogy }, referenceContext, isQuant, deep, recentTopics, effectiveMode === "search");
+    const landing = LANDING_SIGNAL_ON && !deep && effectiveMode !== "search";
+    const systemInstruction = buildSystemInstruction({ board, grade, language, preferredAnalogy }, referenceContext, isQuant, deep, recentTopics, effectiveMode === "search", landing);
 
     // Same gears as /chat: Flash everywhere, extended (HIGH) thinking for
     // reasoning and Deep understanding, Google Search available always.
@@ -973,10 +1034,26 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
       const deltas = useKimi
         ? kimiStream({ system: systemInstruction, history, message })
         : streamGemini(modelName, contents, config, streamSources);
+      // With the Landing Signal on, the reply ends with a hidden ⟦CFY⟧ marker.
+      // Hold back everything from the first ⟦ so it never flashes on screen;
+      // the draft-then-swap replaces the draft with the cleaned final anyway.
+      let held = "";
       for await (const delta of deltas) {
         draft += delta;
         if (res.destroyed) break;
-        send({ type: "delta", text: delta });
+        if (!landing) {
+          send({ type: "delta", text: delta });
+          continue;
+        }
+        held += delta;
+        const brk = held.indexOf("⟦");
+        if (brk === -1) {
+          send({ type: "delta", text: held });
+          held = "";
+        } else {
+          if (brk > 0) send({ type: "delta", text: held.slice(0, brk) });
+          held = held.slice(brk); // keep the possible marker unsent
+        }
       }
     } catch (e: any) {
       // If chunks already reached the student, the client keeps them visible
@@ -994,7 +1071,10 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
     // Draft-then-swap: examiner pass on the complete draft, then cache + done.
     // The label strip rides the same swap: the final "done" text replaces
     // whatever streamed, so a leaked scaffold label never survives the swap.
-    let finalText = stripInternalLabels(draft);
+    // Peel the hidden Landing Signal marker off the draft first (same as /chat).
+    const { trailer: streamTrailer, cleaned: cleanedDraft } = landing ? parseTrailer(draft) : { trailer: null, cleaned: draft };
+    if (landing && streamTrailer) console.log(`[LANDING] stream intent=${streamTrailer.intent} new=${streamTrailer.newKey} check=${streamTrailer.check}`);
+    let finalText = stripInternalLabels(cleanedDraft);
     let verified = false;
     if (deepVerify) {
       send({ type: "checking" });
@@ -1025,6 +1105,19 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
     });
     console.log(`[CHAT_STREAM] total - ${secs(chatT0)} (streamed, verify=${deepVerify ? (verified ? "passed" : "unavailable") : "off"})`);
     res.end();
+    // Record understanding after the stream closes (never blocks the answer).
+    if (landing) {
+      safe(() =>
+        recordLanding({
+          q: pool,
+          userId: uid,
+          conversationId: (req.body?.conversationId as string) || null,
+          message: message || "",
+          isStillFuzzyTap: (message || "").trim() === STILL_CONFUSED_PROMPT,
+          trailer: streamTrailer,
+        })
+      );
+    }
   } catch (error: any) {
     console.warn(`[CHAT_STREAM] total - ${secs(chatT0)} (FAILED: ${error?.message || error})`);
     send({ type: "error", error: "The teacher hit a snag writing this answer. One moment, trying again... 🌱" });
@@ -1088,6 +1181,37 @@ function pcmToWav(pcm: Buffer, sampleRate: number, channels = 1, bitsPerSample =
 
 // Primary + fallback TTS models (both confirmed on the live model list).
 const TTS_MODELS = ["gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tts"];
+
+// The Landing Signal read: an HONEST per-concept progress view. It reports
+// only measured, derived states, and never invents a "you understood this".
+aiRouter.get("/comprehension", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const uid = (req as any).userId as number;
+    if (!LANDING_SIGNAL_ON) return res.json({ enabled: false, concepts: [], summary: { landed: 0, practiced: 0, working: 0 } });
+    const rows = await listConceptMastery(pool, uid);
+    const concepts = rows.map((r) => ({
+      key: r.concept_key,
+      label: r.concept_label || r.concept_key,
+      chapter: r.chapter_tag,
+      // Only the honest three states leave the server: "landed" is a
+      // spaced-confirmed transfer pass, "practiced" a single graded pass,
+      // "working_on_it" everything else (incl. any measured struggle).
+      state: r.state,
+      struggles: r.struggle_count,
+      passes: r.probed_pass_count,
+      lastSeen: r.last_seen_at,
+    }));
+    const summary = {
+      landed: concepts.filter((c) => c.state === "landed").length,
+      practiced: concepts.filter((c) => c.state === "practiced").length,
+      working: concepts.filter((c) => c.state === "working_on_it").length,
+    };
+    res.json({ enabled: true, concepts, summary });
+  } catch (e: any) {
+    console.error("comprehension read error:", e);
+    res.status(500).json({ error: "Could not load your progress right now. Please try again. 🌱" });
+  }
+});
 
 aiRouter.post("/tts", requireAuth, async (req: Request, res: Response) => {
   try {
