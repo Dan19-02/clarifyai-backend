@@ -7,7 +7,7 @@
  * (chat history) for the signed-in student.
  */
 import { Router } from "express";
-import { rateLimit } from "./ai.js";
+import { rateLimit, STILL_CONFUSED_PROMPT } from "./ai.js";
 import type { Request, Response, NextFunction } from "express";
 import bcrypt from "bcryptjs";
 import jwt from "jsonwebtoken";
@@ -31,7 +31,7 @@ import {
   rowToUser,
   DEFAULT_CHAPTERS,
 } from "./db.js";
-import { getEntitlement } from "./subscription.js";
+import { getEntitlement, istDateKey } from "./subscription.js";
 
 /** The account payload sent to the client: profile + chapters + live plan/usage. */
 async function accountPayload(row: any) {
@@ -225,6 +225,42 @@ authRouter.get("/me", requireAuth, async (req: Request, res: Response) => {
   res.json({ user: await accountPayload(row) });
 });
 
+// --- Lifetime study stats (the Diya streak + Doubts-cleared milestones) ---
+// daysActive is the count of distinct IST days with at least one asked
+// question. Read-only and light (rate-limited, one indexed column, no row cap
+// so a heavy user's oldest days are never silently dropped).
+authRouter.get("/me/stats", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const uid = (req as any).userId as number;
+    if (!rateLimit(`stats:${uid}`, 30)) {
+      return res.status(429).json({ error: "One moment, then try again." });
+    }
+    // Only created_at (the covering index idx_messages_user already orders it),
+    // no LIMIT: distinct-day counting must see every day, and dropping the
+    // NEWEST rows (an ASC LIMIT) would break "active today" for busy students.
+    const { rows } = await pool.query(
+      `SELECT created_at FROM messages WHERE user_id = $1 AND role = 'user'`,
+      [uid]
+    );
+    const days = new Set<string>();
+    for (const r of rows) days.add(istDateKey(new Date(r.created_at).getTime()));
+    // "Doubts cleared" counts real asks: every user message except the one-tap
+    // "Still fuzzy?" sentinel (a retry signal, not a new doubt).
+    const { rows: cnt } = await pool.query(
+      `SELECT count(*) AS n FROM messages WHERE user_id = $1 AND role = 'user' AND text <> $2`,
+      [uid, STILL_CONFUSED_PROMPT]
+    );
+    res.json({
+      daysActive: days.size,
+      activeToday: days.has(istDateKey()),
+      doubtsCleared: Number(cnt[0]?.n || 0),
+    });
+  } catch (e) {
+    console.error("stats read error:", e);
+    res.status(500).json({ error: "Could not load your stats right now." });
+  }
+});
+
 // --- Update profile + study log ---
 authRouter.put("/me", requireAuth, async (req: Request, res: Response) => {
   try {
@@ -309,14 +345,23 @@ authRouter.get("/conversations/:id/messages", requireAuth, async (req: Request, 
 authRouter.post("/conversations/:id/messages", requireAuth, async (req: Request, res: Response) => {
   try {
     const uid = (req as any).userId;
-    const { id, role, text, mode, sources, attachments } = req.body || {};
+    const { id, role, text, mode, sources, attachments, deepFor } = req.body || {};
     if (!id || !role || typeof text !== "string") {
       return res.status(400).json({ error: "Invalid message." });
     }
     if (!(await conversationOwnedBy(pool, uid, String(req.params.id)))) {
       return res.status(404).json({ error: "Conversation not found." });
     }
-    await addMessage(pool, uid, { id, conversationId: String(req.params.id), role, text, mode, sources, attachments });
+    await addMessage(pool, uid, {
+      id,
+      conversationId: String(req.params.id),
+      role,
+      text,
+      mode,
+      sources,
+      attachments,
+      deepFor: typeof deepFor === "string" && deepFor ? deepFor : undefined,
+    });
     res.status(201).json({ ok: true });
   } catch (err) {
     console.error("Add message error:", err);

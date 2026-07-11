@@ -196,6 +196,9 @@ CREATE TABLE IF NOT EXISTS messages (
   mode TEXT,
   sources JSONB NOT NULL DEFAULT '[]'::jsonb,
   attachments JSONB NOT NULL DEFAULT '[]'::jsonb,
+  -- For a deep-dive notebook: the id of the answer whose "Go deeper" produced
+  -- it. Lets the client keep that button one-shot across reloads.
+  deep_for TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_messages_user ON messages(user_id, created_at);
@@ -306,6 +309,8 @@ export async function runMigrations(q: Queryable = pool): Promise<void> {
   for (const sql of [
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS conversation_id TEXT`,
     `ALTER TABLE messages ADD COLUMN IF NOT EXISTS attachments JSONB NOT NULL DEFAULT '[]'::jsonb`,
+    // Deep-dive link: which answer's "Go deeper" produced this notebook.
+    `ALTER TABLE messages ADD COLUMN IF NOT EXISTS deep_for TEXT`,
     `ALTER TABLE explanation_cache ADD COLUMN IF NOT EXISTS verified BOOLEAN NOT NULL DEFAULT FALSE`,
     // Google sign-in: link accounts by Google's stable subject id, and let
     // Google-only accounts have no password. Runs once against existing DBs.
@@ -798,11 +803,13 @@ export interface StoredMessage {
   mode?: string;
   sources?: { title: string; uri: string }[];
   attachments?: any[];
+  /** For a deep-dive notebook: id of the answer whose "Go deeper" made it. */
+  deepFor?: string;
 }
 
 export async function getMessages(q: Queryable, userId: number, conversationId: string, limit = 200) {
   const { rows } = await q.query(
-    `SELECT id, role, text, mode, sources, attachments, created_at
+    `SELECT id, role, text, mode, sources, attachments, deep_for, created_at
      FROM messages WHERE user_id = $1 AND conversation_id = $2 ORDER BY created_at ASC LIMIT $3`,
     [userId, conversationId, limit]
   );
@@ -813,6 +820,7 @@ export async function getMessages(q: Queryable, userId: number, conversationId: 
     mode: r.mode || undefined,
     sources: r.sources || [],
     attachments: r.attachments || [],
+    deepFor: r.deep_for || undefined,
     timestamp: new Date(r.created_at).toLocaleTimeString(),
   }));
 }
@@ -820,12 +828,16 @@ export async function getMessages(q: Queryable, userId: number, conversationId: 
 export async function addMessage(q: Queryable, userId: number, m: StoredMessage) {
   // Upsert on id: re-saving an existing message updates its text and sources,
   // which is how a Deep-checked (examiner-corrected) answer replaces the
-  // original in the study log.
+  // original in the study log. deep_for only ever backfills: an existing link
+  // always wins (a re-save that omits it must not erase it), but a row whose
+  // creating save lost the link (e.g. it was the deep-check re-save after the
+  // real first save died on a flaky network) picks it up from any later save.
   await q.query(
-    `INSERT INTO messages (id, user_id, conversation_id, role, text, mode, sources, attachments)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-     ON CONFLICT (id) DO UPDATE SET text = EXCLUDED.text, sources = EXCLUDED.sources`,
-    [m.id, userId, m.conversationId, m.role, m.text, m.mode || null, JSON.stringify(m.sources || []), JSON.stringify(m.attachments || [])]
+    `INSERT INTO messages (id, user_id, conversation_id, role, text, mode, sources, attachments, deep_for)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+     ON CONFLICT (id) DO UPDATE SET text = EXCLUDED.text, sources = EXCLUDED.sources,
+       deep_for = COALESCE(messages.deep_for, EXCLUDED.deep_for)`,
+    [m.id, userId, m.conversationId, m.role, m.text, m.mode || null, JSON.stringify(m.sources || []), JSON.stringify(m.attachments || []), m.deepFor || null]
   );
   // Bump the conversation so the most recently used one floats to the top.
   await q.query(`UPDATE conversations SET updated_at = now() WHERE id = $1 AND user_id = $2`, [m.conversationId, userId]);

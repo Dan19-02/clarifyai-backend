@@ -97,9 +97,29 @@ function assert(cond: any, label: string) {
   const msgs = await getMessages(q, row.id, conv.id, 50);
   assert(msgs.length === 1, "messages dedupe by id (still one row after re-save)");
   assert(msgs[0].text === "Explain inertia (deep-checked)", "re-saving a message id updates its text (deep-check replace)");
+  assert(msgs[0].deepFor === undefined, "a plain message has no deepFor link");
+
+  // Deep-dive link: a notebook remembers which answer's "Go deeper" made it,
+  // and a corrective re-save (which omits the link) must not erase it.
+  await addMessage(q, row.id, { id: "m2", conversationId: conv.id, role: "model", text: "The full notebook", deepFor: "m1" });
+  await addMessage(q, row.id, { id: "m2", conversationId: conv.id, role: "model", text: "The full notebook (deep-checked)" });
+  const withLink = (await getMessages(q, row.id, conv.id, 50)).find((m) => m.id === "m2");
+  assert(withLink?.deepFor === "m1", "deepFor round-trips through save + load");
+  assert(withLink?.text === "The full notebook (deep-checked)", "re-save updates notebook text");
+
+  // Lost-first-save ordering: the deep-check re-save CREATES the row without
+  // the link (the linked save died on a flaky network), then the link arrives
+  // on a later save and backfills — but never overwrites an existing link.
+  await addMessage(q, row.id, { id: "m3", conversationId: conv.id, role: "model", text: "Notebook (deep-checked)" });
+  await addMessage(q, row.id, { id: "m3", conversationId: conv.id, role: "model", text: "Notebook", deepFor: "m1" });
+  let rescued = (await getMessages(q, row.id, conv.id, 50)).find((m) => m.id === "m3");
+  assert(rescued?.deepFor === "m1", "a later save backfills deepFor onto a row created without it");
+  await addMessage(q, row.id, { id: "m3", conversationId: conv.id, role: "model", text: "Notebook", deepFor: "OTHER" });
+  rescued = (await getMessages(q, row.id, conv.id, 50)).find((m) => m.id === "m3");
+  assert(rescued?.deepFor === "m1", "an existing deepFor link is never overwritten");
 
   const convList = await listConversations(q, row.id);
-  assert(convList.length === 1 && convList[0].messageCount === 1, "conversation list reports message count");
+  assert(convList.length === 1 && convList[0].messageCount === 3, "conversation list reports message count");
 
   await deleteConversation(q, row.id, conv.id);
   assert((await listConversations(q, row.id)).length === 0, "conversation delete cascades messages");

@@ -85,6 +85,9 @@ interface PosedCheck {
   chap: string | null;
   kind: Trailer["check"];
   at: number;
+  /** The exact question text when the SERVER posed it (the Ready-to-Land
+   *  confirm flow); model-posed checks have none and grade against the label. */
+  question?: string | null;
 }
 const posedChecks = new Map<string, PosedCheck>();
 const POSED_TTL_MS = 30 * 60_000;
@@ -105,6 +108,31 @@ export function rememberPosedCheck(conversationId: string | null, t: Trailer): v
   }
 }
 
+/** The Ready-to-Land confirm flow poses its own transfer check (a real
+ *  question the server generated), so grading never depends on the model
+ *  emitting a trailer. Same map, same TTL, same gold grading path. */
+export function rememberServerPosedCheck(
+  conversationId: string,
+  check: { conceptKey: string; label: string | null; chap: string | null; question: string }
+): void {
+  console.log(`[LANDING] server posed confirm check "${check.conceptKey}" on conv ${conversationId}`);
+  posedChecks.set(conversationId, {
+    conceptKey: check.conceptKey,
+    label: check.label,
+    chap: check.chap,
+    kind: "transfer",
+    at: Date.now(),
+    question: check.question,
+  });
+}
+
+/** Is a practiced concept eligible for its later-day confirmation right now?
+ *  Uses the SAME day comparison as the landed promotion in recordLanding, so a
+ *  concept offered as "ready" can actually reach landed on a PASS today. */
+export function isSpacedReady(lastPassAt: string | null, now = new Date()): boolean {
+  return !sameDay(lastPassAt, now);
+}
+
 function getPosedCheck(conversationId: string | null): PosedCheck | null {
   if (!conversationId) return null;
   const c = posedChecks.get(conversationId);
@@ -116,10 +144,17 @@ function getPosedCheck(conversationId: string | null): PosedCheck | null {
   return c;
 }
 
+// "Same day" for the spaced-confirmation rule uses the INDIA calendar day, the
+// same boundary every other day in this product uses (trial reset, streak,
+// usage counters). A UTC boundary would let an 11pm-then-1am IST pair count as
+// two different days when it is really one late-night IST session.
+const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
+function istDayKey(ms: number): string {
+  return new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
+}
 function sameDay(aIso: string | null, now = new Date()): boolean {
   if (!aIso) return false;
-  const a = new Date(aIso);
-  return a.getUTCFullYear() === now.getUTCFullYear() && a.getUTCMonth() === now.getUTCMonth() && a.getUTCDate() === now.getUTCDate();
+  return istDayKey(new Date(aIso).getTime()) === istDayKey(now.getTime());
 }
 
 export interface RecordLandingArgs {
@@ -195,17 +230,26 @@ export async function recordLanding(args: RecordLandingArgs): Promise<void> {
     if (posed && looksLikeAttempt) {
       const grade: CheckGrade | null = await gradeStudentCheck(
         posed.label || posed.conceptKey,
-        posed.label ? `A transfer check on: ${posed.label}` : "A transfer check the tutor posed",
+        posed.question || (posed.label ? `A transfer check on: ${posed.label}` : "A transfer check the tutor posed"),
         message
       );
+      // A definitive grade CONSUMES the posed check: without this, the same
+      // check would re-grade against every later message in the conversation,
+      // and a second same-day "pass" would flip a just-earned landed back to
+      // practiced. SKIP/null keep it (they have not attempted it yet).
+      if (grade === "pass" || grade === "partial" || grade === "fail") {
+        if (conversationId) posedChecks.delete(conversationId);
+      }
       if (grade === "pass") {
         const cur = await getConceptMastery(q, userId, prevKey!);
         const priorPass = cur?.probed_pass_count ?? 0;
         const spaced = priorPass >= 1 && !sameDay(cur?.last_pass_at ?? null);
-        // First pass -> practiced. A later-day second pass -> landed.
+        // First pass -> practiced. A later-day second pass -> landed. A pass on
+        // something already landed stays landed (never regress a real win).
+        const nextState = spaced || cur?.state === "landed" ? "landed" : "practiced";
         await emit("understood", "high", "check_pass", "check", {
           incProbedPass: 1,
-          state: spaced ? "landed" : "practiced",
+          state: nextState,
           stampPassNow: true,
         });
         return;

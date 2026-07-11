@@ -312,6 +312,66 @@ const gradePrompt = (concept: string, check: string, studentAnswer: string) =>
   `- PASS only if the student actively produced CORRECT reasoning that shows they can apply the concept to this new case.\n` +
   `When unsure between two grades, choose the LOWER one. If it is not an attempt at this check at all, output SKIP. Output exactly one word: PASS, PARTIAL, FAIL, or SKIP.`;
 
+// ---- Ready-to-Land: server-posed confirmation checks ----------------------
+
+const CONFIRM_QUESTION_SYSTEM =
+  "You are Clarify.AI, a warm, patient teacher for Indian school students (class 6-12). You write exactly ONE short transfer-check question and nothing else: no greeting, no answer, no hints, no options, no labels, no quotes around it.";
+
+const confirmQuestionPrompt = (concept: string, grade: string, board: string, language: string) =>
+  `A student understood "${concept}" yesterday and is back to confirm it stuck. Write ONE fresh transfer-check question on "${concept}" for a ${grade} ${board} student.\n` +
+  `Rules:\n` +
+  `- A NEW everyday situation or fresh example, never a textbook definition ask, never "explain ${concept}".\n` +
+  `- NOT answerable yes/no; it must need 2-4 sentences of the student's own reasoning.\n` +
+  `- Language: ${language} (the language the student studies in).\n` +
+  `- 1 to 3 short sentences, warm and plain, ending with a question mark.\n` +
+  `- Output ONLY the question text.`;
+
+/** Generate the one confirm-check question for a practiced concept. Returns
+ *  null when generation is unavailable: the caller must NOT invent a question
+ *  (a made-up check could be wrong, and wrong checks poison the gold signal). */
+export async function generateConfirmQuestion(
+  concept: string,
+  grade: string,
+  board: string,
+  language: string
+): Promise<string | null> {
+  const t0 = Date.now();
+  const clean = (raw: string): string | null => {
+    // Enforce the app-wide no-em/en-dash rule on model output (this path does
+    // not run through ai.ts's stripInternalLabels backstop), strip stray
+    // wrapping quotes, and keep only the first question if the model rambles.
+    let text = (raw || "")
+      .replace(/\s*—\s*/g, ", ")
+      .replace(/(\d)\s*–\s*(\d)/g, "$1-$2")
+      .replace(/–/g, "-")
+      .trim()
+      .replace(/^["'“”]+|["'“”]+$/g, "")
+      .trim();
+    const q = text.indexOf("?");
+    if (q !== -1) text = text.slice(0, q + 1).trim();
+    if (text.length < 12 || text.length > 600) return null;
+    return text;
+  };
+  try {
+    if (kimiIsAnswerBackend) {
+      const out = await kimiGenerate({ system: CONFIRM_QUESTION_SYSTEM, message: confirmQuestionPrompt(concept, grade, board, language) });
+      console.log(`[CONFIRM_Q] end - ${secs(t0)} (kimi, chars=${out.text.length})`);
+      return clean(out.text);
+    }
+    if (!apiKey) return null;
+    const r = await ai.models.generateContent({
+      model: "gemini-3.5-flash",
+      contents: [{ role: "user", parts: [{ text: confirmQuestionPrompt(concept, grade, board, language) }] }],
+      config: { temperature: 0.7, systemInstruction: CONFIRM_QUESTION_SYSTEM },
+    });
+    console.log(`[CONFIRM_Q] end - ${secs(t0)} (gemini, chars=${(r.text || "").length})`);
+    return clean(r.text || "");
+  } catch (e: any) {
+    console.warn(`[CONFIRM_Q] failed - ${secs(t0)}: ${e?.message || e}`);
+    return null;
+  }
+}
+
 /** Grade a student's answer to a Quick Check. A separate skeptical pass so the
  *  "did they understand" judgment is decoupled from the warm tutor that wrote
  *  the reply. Returns null if grading was unavailable (fail-open to unconfirmed,

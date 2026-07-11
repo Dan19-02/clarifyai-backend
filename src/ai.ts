@@ -18,13 +18,15 @@ import {
   cacheUpsertFull,
   cacheMarkVerified,
   listConceptMastery,
+  getConceptMastery,
+  conversationOwnedBy,
   type CachedAnswer,
   type CacheFacets,
 } from "./db.js";
 import { ai, apiKey } from "./gemini.js";
 import { kimiGenerate, kimiStream, kimiIsAnswerBackend, KIMI_MODEL } from "./kimi.js";
-import { embed, cosine, retrieveContext, verifyAnswer, topicTokens, topicCompatible, secs } from "./knowledge.js";
-import { parseTrailer, recordLanding } from "./landing.js";
+import { embed, cosine, retrieveContext, verifyAnswer, topicTokens, topicCompatible, secs, generateConfirmQuestion } from "./knowledge.js";
+import { parseTrailer, recordLanding, rememberServerPosedCheck, isSpacedReady } from "./landing.js";
 
 if (!apiKey) {
   console.warn("[AI] GEMINI_API_KEY missing: chat/tts/image/live will error until it is set.");
@@ -1187,7 +1189,7 @@ const TTS_MODELS = ["gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tt
 aiRouter.get("/comprehension", requireAuth, async (req: Request, res: Response) => {
   try {
     const uid = (req as any).userId as number;
-    if (!LANDING_SIGNAL_ON) return res.json({ enabled: false, concepts: [], summary: { landed: 0, practiced: 0, working: 0 } });
+    if (!LANDING_SIGNAL_ON) return res.json({ enabled: false, concepts: [], summary: { landed: 0, practiced: 0, working: 0 }, ready: [] });
     const rows = await listConceptMastery(pool, uid);
     const concepts = rows.map((r) => ({
       key: r.concept_key,
@@ -1206,10 +1208,65 @@ aiRouter.get("/comprehension", requireAuth, async (req: Request, res: Response) 
       practiced: concepts.filter((c) => c.state === "practiced").length,
       working: concepts.filter((c) => c.state === "working_on_it").length,
     };
-    res.json({ enabled: true, concepts, summary });
+    // Ready to Land: practiced concepts whose one graded pass was on an
+    // EARLIER day, so a PASS on today's confirm check genuinely promotes to
+    // landed (same day rule as recordLanding). Oldest pass first, max 3: it
+    // must read as a 30-second ritual, never as homework.
+    const ready = rows
+      .filter((r) => r.state === "practiced" && r.last_pass_at && isSpacedReady(r.last_pass_at))
+      // Oldest pass first, compared as real timestamps (String(Date) would sort
+      // by weekday name). Postgres may hand back a Date or an ISO string, so
+      // normalize through getTime().
+      .sort((a, b) => new Date(a.last_pass_at as any).getTime() - new Date(b.last_pass_at as any).getTime())
+      .slice(0, 3)
+      .map((r) => ({ key: r.concept_key, label: r.concept_label || r.concept_key, chapter: r.chapter_tag }));
+    res.json({ enabled: true, concepts, summary, ready });
   } catch (e: any) {
     console.error("comprehension read error:", e);
     res.status(500).json({ error: "Could not load your progress right now. Please try again. 🌱" });
+  }
+});
+
+// Ready to Land, step 2: the student tapped a ready chip, so the SERVER poses
+// one fresh transfer-check question for that concept and remembers it on the
+// conversation. The student's next message then rides the normal chat path,
+// where recordLanding's gold path grades it with the skeptical examiner: a
+// PASS today (a later day than the first) promotes practiced -> landed.
+// Free by construction (never touches the question meter), and it never
+// invents a question when generation is unavailable.
+aiRouter.post("/comprehension/confirm", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const uid = (req as any).userId as number;
+    if (!LANDING_SIGNAL_ON) return res.status(503).json({ error: "This is not available right now." });
+    if (!rateLimit(`confirm:${uid}`, 8, 60 * 60_000)) {
+      return res.status(429).json({ error: "That is plenty of confirming for now. Come back a little later. 🌱" });
+    }
+    const conversationId = String(req.body?.conversationId || "");
+    const conceptKey = String(req.body?.conceptKey || "");
+    if (!conversationId || !conceptKey) return res.status(400).json({ error: "Invalid request." });
+    if (!(await conversationOwnedBy(pool, uid, conversationId))) {
+      return res.status(404).json({ error: "Conversation not found." });
+    }
+    const row = await getConceptMastery(pool, uid, conceptKey);
+    // Only a genuinely ready concept gets a confirm check: practiced, with its
+    // one pass on an earlier day. Anything else would be a check that cannot
+    // keep the card's promise ("one pass today and it lands").
+    if (!row || row.state !== "practiced" || !row.last_pass_at || !isSpacedReady(row.last_pass_at)) {
+      return res.status(409).json({ error: "This one is not ready to confirm right now." });
+    }
+    const label = row.concept_label || row.concept_key;
+    const grade = String(req.body?.grade || "class 6-12");
+    const board = String(req.body?.board || "CBSE");
+    const language = String(req.body?.language || "Hinglish");
+    const question = await generateConfirmQuestion(label, grade, board, language);
+    if (!question) {
+      return res.status(503).json({ error: "Could not prepare a check just now. Please try again in a moment. 🌱" });
+    }
+    rememberServerPosedCheck(conversationId, { conceptKey: row.concept_key, label, chap: row.chapter_tag, question });
+    res.json({ question, label });
+  } catch (e: any) {
+    console.error("confirm check error:", e);
+    res.status(500).json({ error: "Could not prepare a check just now. Please try again in a moment. 🌱" });
   }
 });
 
