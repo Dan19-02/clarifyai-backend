@@ -7,13 +7,18 @@
  *   semantic cache so all vectors are comparable.
  * - Multi-board seed corpus (CBSE / ICSE-ISC / JEE / NEET / General). Retrieval
  *   prefers the student's board (and universal "General" facts).
- * - topicTokens()/sharesTopic(): gate the semantic cache so it never reuses an
- *   answer across unrelated topics (e.g. osmosis vs diffusion).
+ * - topicTokens()/topicCompatible(): gate the semantic cache so it never
+ *   reuses an answer across unrelated topics (e.g. osmosis vs diffusion).
  * - verifyAnswer(): optional deep-verify examiner pass.
+ * - canonicalizeConcept(): background shadow canonical ids for concept keys.
  */
 import { ai, apiKey } from "./gemini.js";
 import { kimiGenerate, kimiIsAnswerBackend } from "./kimi.js";
-import { pool, knowledgeCount, knowledgeIds, knowledgeInsert, knowledgeAll, knowledgeDeleteAll, cacheClearMismatchedEmbeddings } from "./db.js";
+import {
+  pool, knowledgeCount, knowledgeIds, knowledgeInsert, knowledgeAll, knowledgeDeleteAll,
+  cacheClearMismatchedEmbeddings, canonAll, canonInsert, getConceptMastery, upsertConceptMastery,
+  type Queryable,
+} from "./db.js";
 
 // gemini-embedding-001 is the live embeddings model. text-embedding-004 was
 // retired from the API (404s as of 2026-07-02) and is no longer tried.
@@ -23,8 +28,18 @@ let chosenEmbedModel: string | null = null;
 /** Seconds elapsed since t0, formatted for the latency trace logs. */
 export const secs = (t0: number) => ((Date.now() - t0) / 1000).toFixed(1) + "s";
 
+// Short-lived embed memo: the same question is often embedded twice within
+// seconds (the /chat/stream -> /chat fallback retry pair), and concept labels
+// repeat across canonicalization. One entry saves a full network call.
+const embedMemo = new Map<string, { v: number[]; at: number }>();
+const EMBED_MEMO_TTL_MS = 10 * 60_000;
+const EMBED_MEMO_MAX = 300;
+
 export async function embed(text: string, taskType = "SEMANTIC_SIMILARITY"): Promise<number[] | null> {
   if (!apiKey || !text?.trim()) return null;
+  const memoKey = `${taskType}\n${text}`;
+  const hit = embedMemo.get(memoKey);
+  if (hit && Date.now() - hit.at < EMBED_MEMO_TTL_MS) return hit.v;
   const models = chosenEmbedModel ? [chosenEmbedModel] : EMBED_MODELS;
   const embedT0 = Date.now();
   for (const model of models) {
@@ -38,6 +53,12 @@ export async function embed(text: string, taskType = "SEMANTIC_SIMILARITY"): Pro
         if (Array.isArray(values) && values.length) {
           chosenEmbedModel = model;
           console.log(`[GEMINI_EMBED] end - ${secs(t0)} (model=${model}, dims=${values.length})`);
+          if (embedMemo.size >= EMBED_MEMO_MAX) {
+            const cutoff = Date.now() - EMBED_MEMO_TTL_MS;
+            for (const [k, e] of embedMemo) if (e.at < cutoff) embedMemo.delete(k);
+            if (embedMemo.size >= EMBED_MEMO_MAX) embedMemo.clear();
+          }
+          embedMemo.set(memoKey, { v: values, at: Date.now() });
           return values;
         }
         console.warn(`[GEMINI_EMBED] empty - ${secs(t0)} (model=${model}), trying next`);
@@ -139,6 +160,10 @@ const SEED_CORPUS = [
 
 /** Embed and store the seed corpus once (idempotent). */
 export async function ingestKnowledge(): Promise<void> {
+  // Any ingest outcome may change the corpus: drop the cache and advance the
+  // epoch so in-flight reads cannot re-populate it with a partial table.
+  corpusEpoch++;
+  corpusCache = null;
   try {
     if (!apiKey) {
       console.warn("[RAG] No GEMINI_API_KEY: skipping knowledge ingestion (RAG disabled).");
@@ -189,6 +214,11 @@ export async function ingestKnowledge(): Promise<void> {
     console.log(`[RAG] Ingested ${ok}/${SEED_CORPUS.length} knowledge chunks (CBSE/ICSE/JEE/NEET/General)${ok ? "" : " (embeddings unavailable)"}.`);
   } catch (e: any) {
     console.warn("[RAG] Ingestion skipped:", e.message);
+  } finally {
+    // A request served mid-ingest may have cached a partial corpus: drop it
+    // and advance the epoch so late-resolving reads cannot re-cache it.
+    corpusEpoch++;
+    corpusCache = null;
   }
 }
 
@@ -196,6 +226,13 @@ export async function ingestKnowledge(): Promise<void> {
  * Top relevant notes for a question (given its embedding), preferring the
  * student's board and universal "General" facts. Returns null if nothing fits.
  */
+// The corpus only changes at startup ingest, so hold it in memory instead of
+// re-fetching every embedded row from Postgres on each cache-miss request.
+// The epoch guards against a read that STARTED mid-ingest resolving after the
+// post-ingest invalidation and caching a partial corpus forever.
+let corpusCache: Awaited<ReturnType<typeof knowledgeAll>> | null = null;
+let corpusEpoch = 0;
+
 export async function retrieveContext(
   queryEmbedding: number[] | null,
   board = "",
@@ -205,7 +242,12 @@ export async function retrieveContext(
   if (!queryEmbedding) return null;
   let rows;
   try {
-    rows = await knowledgeAll(pool);
+    rows = corpusCache;
+    if (!rows) {
+      const epoch = corpusEpoch;
+      rows = await knowledgeAll(pool);
+      if (epoch === corpusEpoch) corpusCache = rows;
+    }
   } catch {
     return null;
   }
@@ -369,6 +411,85 @@ export async function generateConfirmQuestion(
   } catch (e: any) {
     console.warn(`[CONFIRM_Q] failed - ${secs(t0)}: ${e?.message || e}`);
     return null;
+  }
+}
+
+// ---- Canonical concept ids (shadow field) ----------------------------------
+//
+// The model mints concept keys freehand ("photosynthesis-process" one day,
+// "photosynthesis" the next), which is fine for one student's view but breaks
+// cross-student aggregation. canonicalizeConcept resolves each key ONCE to a
+// stable canonical id: exact slug match first, then embedding similarity
+// against the global registry, else the key becomes a new canonical entry.
+// Shadow-only: nothing user-facing reads it yet; every failure is swallowed.
+
+/** Normalize a model-minted key into a canonical slug (strips class/grade
+ *  tags). NFKC + unicode-aware classes so "CO₂" keeps its 2 (never colliding
+ *  with "CO") and Hindi/Devanagari keys produce a real slug instead of "". */
+export function canonSlug(key: string): string {
+  return (key || "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, "-")
+    .replace(/-(class|grade|std)-?\d{1,2}(?=-|$)/g, "")
+    .replace(/-+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 120);
+}
+
+/** Labels originate from the model's trailer (student-influenceable text) and
+ *  land in a GLOBAL registry, so they are flattened and capped before insert. */
+function canonLabel(label: string | null): string | null {
+  const clean = (label || "").replace(/[\u0000-\u001f\u007f`"\\]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
+  return clean || null;
+}
+
+const CANON_MATCH_THRESHOLD = 0.93; // conservative: a missed merge is recoverable, a false merge is not
+
+// Only the canonical KEYS stay resident (strings, not 3072-dim vectors); the
+// promise makes the cold load single-flight so concurrent calls share one
+// SELECT and no call ever overwrites another's freshly-added key.
+let canonKeysPromise: Promise<Set<string>> | null = null;
+
+export async function canonicalizeConcept(
+  q: Queryable,
+  userId: number,
+  conceptKey: string,
+  label: string | null
+): Promise<void> {
+  try {
+    const row = await getConceptMastery(q, userId, conceptKey);
+    if (!row || row.canonical_key) return; // no row yet, or already resolved
+    const slug = canonSlug(conceptKey);
+    if (!slug) return;
+    canonKeysPromise ??= canonAll(q).then((rows) => new Set(rows.map((r) => r.canonical_key)));
+    const keys = await canonKeysPromise;
+    let canonical = keys.has(slug) ? slug : null;
+    if (!canonical) {
+      // Unseen slug (rare): match by meaning against the registry, fetched
+      // locally so the embeddings are never retained in memory.
+      const vec = await embed(label || conceptKey.replace(/-/g, " "));
+      if (vec) {
+        const registry = await canonAll(q);
+        let best: { key: string; s: number } | null = null;
+        for (const c of registry) {
+          if (!Array.isArray(c.embedding)) continue;
+          const s = cosine(vec, c.embedding);
+          if (s >= CANON_MATCH_THRESHOLD && (!best || s > best.s)) best = { key: c.canonical_key, s };
+        }
+        canonical = best?.key ?? null;
+      }
+      if (!canonical) {
+        // A brand-new concept: the slug itself becomes the canonical id.
+        await canonInsert(q, slug, canonLabel(label), vec ?? null);
+        keys.add(slug);
+        canonical = slug;
+      }
+    }
+    await upsertConceptMastery(q, userId, conceptKey, { canonicalKey: canonical });
+  } catch (e: any) {
+    canonKeysPromise = null; // a failed cold load must not stick as a rejected promise
+    console.warn(`[CANON] canonicalize failed (non-fatal): ${e?.message || e}`);
   }
 }
 

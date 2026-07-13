@@ -10,7 +10,6 @@ import {
   initSchema,
   createUser,
   getUserByEmail,
-  getUserById,
   updateUser,
   addMessage,
   getMessages,
@@ -25,6 +24,12 @@ import {
   knowledgeCount,
   knowledgeAll,
   knowledgeDeleteAll,
+  recordComprehensionEvent,
+  listComprehensionEventsSince,
+  upsertConceptMastery,
+  getConceptMastery,
+  canonAll,
+  canonInsert,
   rowToUser,
 } from "./db.js";
 
@@ -109,7 +114,7 @@ function assert(cond: any, label: string) {
 
   // Lost-first-save ordering: the deep-check re-save CREATES the row without
   // the link (the linked save died on a flaky network), then the link arrives
-  // on a later save and backfills — but never overwrites an existing link.
+  // on a later save and backfills, but never overwrites an existing link.
   await addMessage(q, row.id, { id: "m3", conversationId: conv.id, role: "model", text: "Notebook (deep-checked)" });
   await addMessage(q, row.id, { id: "m3", conversationId: conv.id, role: "model", text: "Notebook", deepFor: "m1" });
   let rescued = (await getMessages(q, row.id, conv.id, 50)).find((m) => m.id === "m3");
@@ -158,6 +163,35 @@ function assert(cond: any, label: string) {
   // jsonb_array_length, which pg-mem lacks; its call site is try/catch-safe).
   await knowledgeDeleteAll(q);
   assert((await knowledgeCount(q)) === 0, "knowledgeDeleteAll purges the corpus for re-ingestion");
+
+  // Landing Signal storage: the exact queries recordLanding + the session
+  // summary + the forgetting curve use, run against pg-mem.
+  await recordComprehensionEvent(q, {
+    userId: row.id, conversationId: null, conceptKey: "ohms-law", conceptLabel: "Ohm's Law",
+    chapterTag: "Electricity", triggerType: "check_pass", verdict: "understood", confidence: "high", source: "check",
+  });
+  const todays = await listComprehensionEventsSince(q, row.id, new Date(Date.now() - 60_000).toISOString());
+  assert(todays.length === 1 && todays[0].trigger_type === "check_pass", "comprehension events read back since a timestamp");
+
+  await upsertConceptMastery(q, row.id, "ohms-law", {
+    conceptLabel: "Ohm's Law", state: "landed", incProbedPass: 1, stampPassNow: true,
+    reviewStage: 0, nextReviewAt: new Date(Date.now() + 3 * 864e5).toISOString(),
+  });
+  let mastery = await getConceptMastery(q, row.id, "ohms-law");
+  assert(mastery?.state === "landed" && mastery.probed_pass_count === 1, "mastery upsert applies state + pass delta");
+  assert(!!mastery?.first_seen_at, "first_seen_at is stamped on first insert");
+  assert(!!mastery?.next_review_at && mastery.review_stage === 0, "forgetting-curve schedule round-trips");
+  await upsertConceptMastery(q, row.id, "ohms-law", { nextReviewAt: null, reviewStage: 3 });
+  mastery = await getConceptMastery(q, row.id, "ohms-law");
+  assert(mastery?.next_review_at === null && mastery.review_stage === 3, "explicit null clears next_review_at");
+  await upsertConceptMastery(q, row.id, "ohms-law", { canonicalKey: "ohms-law" });
+  mastery = await getConceptMastery(q, row.id, "ohms-law");
+  assert(mastery?.canonical_key === "ohms-law", "canonical shadow key round-trips");
+
+  await canonInsert(q, "ohms-law", "Ohm's Law", [0.1, 0.2]);
+  await canonInsert(q, "ohms-law", "duplicate", null); // ON CONFLICT DO NOTHING
+  const canon = await canonAll(q);
+  assert(canon.length === 1 && Array.isArray(canon[0].embedding), "canon registry inserts once + embedding round-trips");
 
   console.log("\nDB SMOKE TEST PASSED ✓");
   process.exit(0);

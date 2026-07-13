@@ -1,7 +1,7 @@
 /**
- * AI routes: chat (Standard / Thinking / Search), text-to-speech, image
- * diagrams, and the live voice WebSocket. Plus the teaching system prompt, the
- * optional open-source generation backend, and the shared explanation cache.
+ * AI routes: chat (Standard / Thinking / Search), text-to-speech, and the live
+ * voice WebSocket. Plus the teaching system prompt, the Kimi-primary/Gemini-
+ * fallback model routing, and the shared explanation cache.
  */
 import { Router } from "express";
 import type { Request, Response } from "express";
@@ -10,7 +10,7 @@ import crypto from "crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { Modality } from "@google/genai";
 import { requireAuth, userIdFromToken } from "./auth.js";
-import { meterNewQuestionByUserId, refundNewQuestionByUserId, paywallMessage } from "./subscription.js";
+import { meterNewQuestionByUserId, refundNewQuestionByUserId, paywallMessage, istDayStartIso } from "./subscription.js";
 import {
   pool,
   cacheGetByKey,
@@ -19,6 +19,7 @@ import {
   cacheMarkVerified,
   listConceptMastery,
   getConceptMastery,
+  listComprehensionEventsSince,
   conversationOwnedBy,
   type CachedAnswer,
   type CacheFacets,
@@ -26,7 +27,7 @@ import {
 import { ai, apiKey } from "./gemini.js";
 import { kimiGenerate, kimiStream, kimiIsAnswerBackend, KIMI_MODEL } from "./kimi.js";
 import { embed, cosine, retrieveContext, verifyAnswer, topicTokens, topicCompatible, secs, generateConfirmQuestion } from "./knowledge.js";
-import { parseTrailer, recordLanding, rememberServerPosedCheck, isSpacedReady } from "./landing.js";
+import { parseTrailer, recordLanding, rememberServerPosedCheck, confirmKind } from "./landing.js";
 
 if (!apiKey) {
   console.warn("[AI] GEMINI_API_KEY missing: chat/tts/image/live will error until it is set.");
@@ -97,8 +98,8 @@ function memCacheSet(key: string, value: CachedAnswer): void {
 }
 // Cosine threshold for semantic cache reuse. Conservative on purpose: a WRONG
 // reuse (e.g. osmosis answer for a diffusion question) hurts more than a miss.
-// text-embedding-004 paraphrases score ~0.81 and near-different concepts ~0.85,
-// so 0.90 only reuses near-identical rephrasings. Tunable via env w/ monitoring.
+// 0.90 only reuses near-identical rephrasings on the live embedder
+// (gemini-embedding-001). Tunable via env with monitoring.
 const SEMANTIC_THRESHOLD = Number(process.env.SEMANTIC_THRESHOLD) || 0.9;
 
 // The Landing Signal (understanding detection) ships behind a flag, silent-first.
@@ -151,15 +152,18 @@ function sanitizeDashes(text: string): string {
     .replace(/(\d)\s*–\s*(\d)/g, "$1-$2") // numeric range en-dash to hyphen
     .replace(/–/g, "-"); // any other en-dash (U+2013) to hyphen
 }
+// Compiled once: these run twice per fresh answer (draft + verified text).
+const LABEL_PATTERN = `\\*{0,2}(?:${ROLE_LABELS})\\*{0,2}[ \\t]*[:：]\\*{0,2}[ \\t]*`;
+const LABEL_AFTER_RULE_RX = new RegExp(`\\n-{3,}[ \\t]*\\n(\\s*${LABEL_PATTERN})`, "gi");
+const LABEL_LINE_OPEN_RX = new RegExp(`^([ \\t]*(?:[-*>][ \\t]+|\\d+\\.[ \\t]+)?)${LABEL_PATTERN}`, "gim");
 function stripInternalLabels(text: string): string {
-  const label = `\\*{0,2}(?:${ROLE_LABELS})\\*{0,2}[ \\t]*[:：]\\*{0,2}[ \\t]*`;
   return sanitizeDashes(
     (text || "")
       // A label sitting on its own line just below a horizontal rule: drop both.
-      .replace(new RegExp(`\\n-{3,}[ \\t]*\\n(\\s*${label})`, "gi"), "\n")
+      .replace(LABEL_AFTER_RULE_RX, "\n")
       // A label opening a line (optionally after a bullet/number marker): drop it,
       // keep the sentence that follows on the same line.
-      .replace(new RegExp(`^([ \\t]*(?:[-*>][ \\t]+|\\d+\\.[ \\t]+)?)${label}`, "gim"), "$1")
+      .replace(LABEL_LINE_OPEN_RX, "$1")
       // RAG note labels pasted as literal citations, e.g.
       // "[Physics: Refraction of Light · Class 10]" (Gemini is a diligent citer).
       .replace(/\s*\[(?:Physics|Chemistry|Biology|Mathematics|Study Guidance):[^\]\n]{0,120}\]/g, "")
@@ -625,9 +629,12 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
     ) => {
       const v = await verifyAnswer(message, hit.text);
       if (v.verified) {
-        await upgrade(v.text);
         logTotal("cache hit + deep-check upgrade");
-        return res.json({ text: v.text, sources: hit.sources || [], cached: true, verification: "passed" });
+        res.json({ text: v.text, sources: hit.sources || [], cached: true, verification: "passed" });
+        // Upgrade the stored entry AFTER responding: pure bookkeeping (the
+        // closures are error-swallowed), so it never delays the answer.
+        void upgrade(v.text);
+        return;
       }
       logTotal("cache hit, deep-check unavailable");
       return res.json({ text: hit.text, sources: hit.sources || [], cached: true, verification: "unavailable" });
@@ -657,10 +664,15 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
       // 2) Semantic cache: embed once (reused for RAG) and match near-duplicates.
       // Personalized requests skip the semantic match entirely: an answer
       // shaped for another student's study log is never a safe near-duplicate.
-      queryEmbedding = await embed(message);
+      // The candidate fetch is independent of the embedding, so both run in
+      // parallel and the DB read hides under the embed network call.
+      const [emb, candidates] = await Promise.all([
+        embed(message),
+        personalized ? Promise.resolve([]) : safe(() => cacheCandidates(pool, facets)).then((c) => c || []),
+      ]);
+      queryEmbedding = emb;
       if (queryEmbedding && !personalized) {
         const qTokens = topicTokens(message);
-        const candidates = (await safe(() => cacheCandidates(pool, facets))) || [];
         let best: { cacheKey: string; text: string; sources: any[]; verified: boolean } | null = null;
         let bestScore = 0;
         for (const c of candidates) {
@@ -708,11 +720,19 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
         finalText = stripInternalLabels(v.text);
         verified = v.verified;
       }
+      // The verified flag records whether the examiner pass actually ran, so
+      // later Deep-check requests know whether this entry still needs one.
+      if (cacheable) memCacheSet(cacheKey, { text: finalText, sources: sources || [], verified });
+      logTotal(`generated (mode=${effectiveMode}, verify=${deepVerify ? (verified ? "passed" : "unavailable") : "off"})`);
+      res.json({
+        text: finalText,
+        sources: sources || [],
+        ...(deepVerify ? { verification: verified ? "passed" : "unavailable" } : {}),
+      });
+      // Persist the cache entry AFTER responding: a pure, error-swallowed
+      // write that the student should never wait on.
       if (cacheable) {
-        // The verified flag records whether the examiner pass actually ran, so
-        // later Deep-check requests know whether this entry still needs one.
-        memCacheSet(cacheKey, { text: finalText, sources: sources || [], verified });
-        await safe(() =>
+        void safe(() =>
           cacheUpsertFull(pool, {
             cacheKey,
             ...facets,
@@ -726,12 +746,6 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
           })
         );
       }
-      logTotal(`generated (mode=${effectiveMode}, verify=${deepVerify ? (verified ? "passed" : "unavailable") : "off"})`);
-      res.json({
-        text: finalText,
-        sources: sources || [],
-        ...(deepVerify ? { verification: verified ? "passed" : "unavailable" } : {}),
-      });
       // Record understanding AFTER responding: never block or break the answer.
       if (landing) {
         safe(() =>
@@ -798,7 +812,7 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
     // Deep understanding view, default thinking for quick answers. The Google
     // Search tool rides on every call, so any answer can ground itself when
     // the model decides it needs the live web.
-    let modelName = NORMAL_MODEL;
+    const modelName = NORMAL_MODEL;
     const config: any = { systemInstruction, temperature, tools: [{ googleSearch: {} }] };
     if (isQuant || deep) config.thinkingConfig = { thinkingLevel: "HIGH" };
 
@@ -869,8 +883,9 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
  * {type:"checking"} examiner started, {type:"done",text,sources,verification?}
  * final authoritative answer, {type:"fallback",reason} use plain /chat,
  * {type:"error",error}. Cache hits emit their full text as one delta.
- * Search, image, and no-open-source requests fall back to /chat, which keeps
- * its Gemini paths and remains the safety net when the stream fails.
+ * Search and image requests (and a fully unconfigured backend) fall back to
+ * /chat, which keeps its Gemini paths and remains the safety net when the
+ * stream fails.
  */
 aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) => {
   const chatT0 = Date.now();
@@ -955,13 +970,14 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
       } else {
         send({ type: "checking" });
         const v = await verifyAnswer(message, hit.text);
-        if (v.verified) await upgrade(v.text);
         send({
           type: "done",
           text: v.verified ? v.text : hit.text,
           sources: hit.sources || [],
           verification: v.verified ? "passed" : "unavailable",
         });
+        // Upgrade the stored entry AFTER the swap ships (error-swallowed).
+        if (v.verified) void upgrade(v.text);
       }
       console.log(`[CHAT_STREAM] total - ${secs(chatT0)} (${path})`);
       res.end();
@@ -980,10 +996,14 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
           "exact cache hit"
         );
       }
-      queryEmbedding = await embed(message);
+      // Embed and candidate fetch are independent: run in parallel (same as /chat).
+      const [emb, candidates] = await Promise.all([
+        embed(message),
+        personalized ? Promise.resolve([]) : safe(() => cacheCandidates(pool, facets)).then((c) => c || []),
+      ]);
+      queryEmbedding = emb;
       if (queryEmbedding && !personalized) {
         const qTokens = topicTokens(message);
-        const candidates = (await safe(() => cacheCandidates(pool, facets))) || [];
         let best: { cacheKey: string; text: string; sources: any[]; verified: boolean } | null = null;
         let bestScore = 0;
         for (const c of candidates) {
@@ -1018,15 +1038,18 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
 
     // Same gears as /chat: Flash everywhere, extended (HIGH) thinking for
     // reasoning and Deep understanding, Google Search available always.
-    // (Gemini config; only built for the Gemini branch below.)
+    // The Gemini config/contents are genuinely only built for the Gemini branch.
     const modelName = useKimi ? KIMI_MODEL : NORMAL_MODEL;
-    const config: any = { systemInstruction, temperature, tools: [{ googleSearch: {} }] };
-    if (isQuant || deep) config.thinkingConfig = { thinkingLevel: "HIGH" };
-    const contents: any[] = [];
-    if (Array.isArray(history)) {
-      for (const h of history) contents.push({ role: h.role === "user" ? "user" : "model", parts: [{ text: h.text }] });
+    let config: any = null;
+    let contents: any[] = [];
+    if (!useKimi) {
+      config = { systemInstruction, temperature, tools: [{ googleSearch: {} }] };
+      if (isQuant || deep) config.thinkingConfig = { thinkingLevel: "HIGH" };
+      if (Array.isArray(history)) {
+        for (const h of history) contents.push({ role: h.role === "user" ? "user" : "model", parts: [{ text: h.text }] });
+      }
+      contents.push({ role: "user", parts: [{ text: message || "" }] });
     }
-    contents.push({ role: "user", parts: [{ text: message || "" }] });
 
     // Stream the draft. Any failure (API error, empty stream) hands the
     // request back to the client, which retries on plain /chat.
@@ -1084,9 +1107,18 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
       finalText = stripInternalLabels(v.text);
       verified = v.verified;
     }
+    if (cacheable) memCacheSet(cacheKey, { text: finalText, sources: streamSources, verified });
+    send({
+      type: "done",
+      text: finalText,
+      sources: streamSources,
+      ...(deepVerify ? { verification: verified ? "passed" : "unavailable" } : {}),
+    });
+    console.log(`[CHAT_STREAM] total - ${secs(chatT0)} (streamed, verify=${deepVerify ? (verified ? "passed" : "unavailable") : "off"})`);
+    res.end();
+    // Persist the cache entry AFTER the swap ships (pure, error-swallowed write).
     if (cacheable) {
-      memCacheSet(cacheKey, { text: finalText, sources: streamSources, verified });
-      await safe(() =>
+      void safe(() =>
         cacheUpsertFull(pool, {
           cacheKey,
           ...facets,
@@ -1099,14 +1131,6 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
         })
       );
     }
-    send({
-      type: "done",
-      text: finalText,
-      sources: streamSources,
-      ...(deepVerify ? { verification: verified ? "passed" : "unavailable" } : {}),
-    });
-    console.log(`[CHAT_STREAM] total - ${secs(chatT0)} (streamed, verify=${deepVerify ? (verified ? "passed" : "unavailable") : "off"})`);
-    res.end();
     // Record understanding after the stream closes (never blocks the answer).
     if (landing) {
       safe(() =>
@@ -1189,8 +1213,16 @@ const TTS_MODELS = ["gemini-3.1-flash-tts-preview", "gemini-2.5-flash-preview-tt
 aiRouter.get("/comprehension", requireAuth, async (req: Request, res: Response) => {
   try {
     const uid = (req as any).userId as number;
-    if (!LANDING_SIGNAL_ON) return res.json({ enabled: false, concepts: [], summary: { landed: 0, practiced: 0, working: 0 }, ready: [] });
-    const rows = await listConceptMastery(pool, uid);
+    if (!LANDING_SIGNAL_ON)
+      return res.json({
+        enabled: false, concepts: [], summary: { landed: 0, practiced: 0, working: 0 }, ready: [],
+        today: { learned: [], fuzzy: [], touched: 0 },
+      });
+    // Mastery rows and today's events are independent reads: fetch in parallel.
+    const [rows, todayEvents] = await Promise.all([
+      listConceptMastery(pool, uid),
+      safe(() => listComprehensionEventsSince(pool, uid, istDayStartIso())).then((r) => r || []),
+    ]);
     const concepts = rows.map((r) => ({
       key: r.concept_key,
       label: r.concept_label || r.concept_key,
@@ -1202,6 +1234,10 @@ aiRouter.get("/comprehension", requireAuth, async (req: Request, res: Response) 
       struggles: r.struggle_count,
       passes: r.probed_pass_count,
       lastSeen: r.last_seen_at,
+      // Time-to-understand raw material: when this concept was first measured
+      // and when it last passed a check (client renders the journey).
+      firstSeen: r.first_seen_at,
+      lastPass: r.last_pass_at,
     }));
     const summary = {
       landed: concepts.filter((c) => c.state === "landed").length,
@@ -1209,18 +1245,45 @@ aiRouter.get("/comprehension", requireAuth, async (req: Request, res: Response) 
       working: concepts.filter((c) => c.state === "working_on_it").length,
     };
     // Ready to Land: practiced concepts whose one graded pass was on an
-    // EARLIER day, so a PASS on today's confirm check genuinely promotes to
-    // landed (same day rule as recordLanding). Oldest pass first, max 3: it
-    // must read as a 30-second ritual, never as homework.
+    // EARLIER day ("confirm": a PASS today genuinely lands it), plus landed
+    // concepts whose forgetting-curve re-check has come due ("refresh").
+    // Oldest pass first, confirms before refreshers, max 3 in total: it must
+    // read as a 30-second ritual, never as homework.
     const ready = rows
-      .filter((r) => r.state === "practiced" && r.last_pass_at && isSpacedReady(r.last_pass_at))
+      .map((r) => ({ r, kind: confirmKind(r) }))
+      .filter((x): x is { r: (typeof rows)[number]; kind: "confirm" | "refresh" } => x.kind !== null)
       // Oldest pass first, compared as real timestamps (String(Date) would sort
       // by weekday name). Postgres may hand back a Date or an ISO string, so
       // normalize through getTime().
-      .sort((a, b) => new Date(a.last_pass_at as any).getTime() - new Date(b.last_pass_at as any).getTime())
+      .sort(
+        (a, b) =>
+          (a.kind === b.kind ? 0 : a.kind === "confirm" ? -1 : 1) ||
+          new Date(a.r.last_pass_at as any).getTime() - new Date(b.r.last_pass_at as any).getTime()
+      )
       .slice(0, 3)
-      .map((r) => ({ key: r.concept_key, label: r.concept_label || r.concept_key, chapter: r.chapter_tag }));
-    res.json({ enabled: true, concepts, summary, ready });
+      .map((x) => ({ key: x.r.concept_key, label: x.r.concept_label || x.r.concept_key, chapter: x.r.chapter_tag, kind: x.kind }));
+    // Session memory summary: what happened TODAY (IST), from the honest event
+    // log, in order. "learned" = an examiner-graded pass that was not
+    // contradicted by a LATER measured negative today; "fuzzy" = a measured
+    // negative with no later pass; everything else just counts as touched.
+    const byKey = new Map<string, { label: string; passed: boolean; struggled: boolean }>();
+    for (const e of todayEvents) {
+      const cur = byKey.get(e.concept_key) || { label: e.concept_label || e.concept_key, passed: false, struggled: false };
+      if (e.trigger_type === "check_pass") {
+        cur.passed = true;
+        cur.struggled = false;
+      } else if (e.verdict === "not_understood") {
+        cur.struggled = true;
+        cur.passed = false;
+      }
+      byKey.set(e.concept_key, cur);
+    }
+    const today = {
+      learned: [...byKey.entries()].filter(([, v]) => v.passed).map(([key, v]) => ({ key, label: v.label })),
+      fuzzy: [...byKey.entries()].filter(([, v]) => !v.passed && v.struggled).map(([key, v]) => ({ key, label: v.label })),
+      touched: byKey.size,
+    };
+    res.json({ enabled: true, concepts, summary, ready, today });
   } catch (e: any) {
     console.error("comprehension read error:", e);
     res.status(500).json({ error: "Could not load your progress right now. Please try again. 🌱" });
@@ -1248,10 +1311,10 @@ aiRouter.post("/comprehension/confirm", requireAuth, async (req: Request, res: R
       return res.status(404).json({ error: "Conversation not found." });
     }
     const row = await getConceptMastery(pool, uid, conceptKey);
-    // Only a genuinely ready concept gets a confirm check: practiced, with its
-    // one pass on an earlier day. Anything else would be a check that cannot
-    // keep the card's promise ("one pass today and it lands").
-    if (!row || row.state !== "practiced" || !row.last_pass_at || !isSpacedReady(row.last_pass_at)) {
+    // Only a genuinely ready concept gets a check: practiced with its one pass
+    // on an earlier day ("one pass today and it lands"), or landed with its
+    // forgetting-curve re-check due (same shared predicate as the queue).
+    if (!row || !confirmKind(row)) {
       return res.status(409).json({ error: "This one is not ready to confirm right now." });
     }
     const label = row.concept_label || row.concept_key;
@@ -1277,7 +1340,6 @@ aiRouter.post("/tts", requireAuth, async (req: Request, res: Response) => {
     if (!rateLimit(`${uid}:tts`, 30)) return res.status(429).json({ error: "Too many audio requests right now. Please wait a moment." });
     if (!apiKey) return res.status(500).json({ error: "GEMINI_API_KEY is missing." });
 
-    let lastErr: any = null;
     for (const model of TTS_MODELS) {
       try {
         const t0 = Date.now();
@@ -1302,7 +1364,6 @@ aiRouter.post("/tts", requireAuth, async (req: Request, res: Response) => {
         console.log(`[GEMINI_TTS] end - ${secs(t0)} (model=${model}, ${isWav ? "container passthrough" : `wrapped pcm@${rate}Hz`}, ${Math.round(wav.length / 1024)}KB)`);
         return res.json({ audio: wav.toString("base64") });
       } catch (e: any) {
-        lastErr = e;
         console.warn(`[GEMINI_TTS] ${model} failed: ${e?.message}`);
       }
     }

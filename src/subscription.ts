@@ -59,6 +59,13 @@ export function nextIstMidnight(nowMs = Date.now()): string {
   return new Date(shifted.getTime() - IST_OFFSET_MS).toISOString();
 }
 
+/** ISO timestamp (UTC) of today's IST midnight: "since when is it today in India". */
+export function istDayStartIso(nowMs = Date.now()): string {
+  const shifted = new Date(nowMs + IST_OFFSET_MS);
+  shifted.setUTCHours(0, 0, 0, 0);
+  return new Date(shifted.getTime() - IST_OFFSET_MS).toISOString();
+}
+
 export type SubState = "trial" | "active" | "trial_expired" | "plan_expired";
 
 export interface Entitlement {

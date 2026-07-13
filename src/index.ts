@@ -47,7 +47,7 @@ app.use(
 app.post("/api/billing/webhook", express.raw({ type: "*/*" }), razorpayWebhookHandler);
 
 // Body size: only the image-capable chat routes carry base64 photos (up to 6),
-// so they keep a generous limit — and they sit behind requireAuth + per-user
+// so they keep a generous limit, and they sit behind requireAuth + per-user
 // rate limiting. Every other route takes a tight 1mb cap to shrink the
 // request-body DoS surface (a giant JSON blob no longer ties up the parser).
 const imageJson = express.json({ limit: "25mb" });
@@ -69,12 +69,6 @@ app.use("/api", aiRouter);
 const PORT = Number(process.env.PORT) || 4000;
 const server = http.createServer(app);
 attachLiveWebSocket(server);
-
-// await initDb();
-// server.listen(PORT, () => console.log(`Clarify.AI backend running on http://localhost:${PORT}`));
-
-// // Seed the RAG knowledge base in the background (doesn't block startup).
-// ingestKnowledge().catch((e) => console.warn("[RAG] ingest error:", e.message));
 
 async function start() {
   await initDb();

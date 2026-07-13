@@ -12,9 +12,9 @@
  * locked summary with their saved-point count. A lapsed pass read-locks the
  * notebook, it never deletes anything.
  *
- * Model split follows the house strategy: Gemini Flash for the tiny
- * classification tool-call (fast, cheap, runs async after save), MiniMax for
- * the Clarify notes generation with Gemini as the fallback, same as chat.
+ * Models: Gemini Flash for the tiny classification tool-call (fast, cheap,
+ * runs async after save) and for the Clarify notes generation. (The old
+ * MiniMax notes path was retired with the rest of that brain.)
  */
 import { Router } from "express";
 import type { Request, Response } from "express";

@@ -257,7 +257,7 @@ CREATE TABLE IF NOT EXISTS knowledge_chunks (
   embedding JSONB NOT NULL
 );
 
--- The Landing Signal (see ai.ts): whether a concept has landed for a student.
+-- The Landing Signal (see landing.ts): whether a concept has landed for a student.
 -- comprehension_events is an append-only audit log and the honesty source of
 -- truth; concept_mastery is the derived per-concept state the UI reads. We
 -- store only DERIVED verdicts, never the student's raw answers (minors).
@@ -276,6 +276,7 @@ CREATE TABLE IF NOT EXISTS comprehension_events (
   source TEXT NOT NULL,            -- tap | check | inferred | self_report
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+CREATE INDEX IF NOT EXISTS idx_comp_events_user ON comprehension_events(user_id, created_at);
 
 CREATE TABLE IF NOT EXISTS concept_mastery (
   user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -289,9 +290,25 @@ CREATE TABLE IF NOT EXISTS concept_mastery (
   inferred_pass_count INTEGER NOT NULL DEFAULT 0, -- behavioral (never promotes alone)
   last_pass_at TIMESTAMPTZ,                        -- for spaced confirmation (later-day 2nd pass = landed)
   last_verdict TEXT,
+  first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(), -- first measured touch (time-to-understand runs from here)
+  -- Forgetting curve: how many post-landed retention passes (0..3) and when
+  -- the next gentle re-check is due. NULL next_review_at = nothing scheduled.
+  review_stage INTEGER NOT NULL DEFAULT 0,
+  next_review_at TIMESTAMPTZ,
+  -- Shadow canonical id: normalized cross-student concept identity. Written in
+  -- the background, read by nothing user-facing yet (aggregation groundwork).
+  canonical_key TEXT,
   last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (user_id, concept_key)
+);
+
+-- Global registry of canonical concepts (label + embedding for match-by-meaning).
+CREATE TABLE IF NOT EXISTS concept_canon (
+  canonical_key TEXT PRIMARY KEY,
+  label TEXT,
+  embedding JSONB,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 `;
 
@@ -353,9 +370,37 @@ export async function runMigrations(q: Queryable = pool): Promise<void> {
       inferred_pass_count INTEGER NOT NULL DEFAULT 0,
       last_pass_at TIMESTAMPTZ,
       last_verdict TEXT,
+      first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      review_stage INTEGER NOT NULL DEFAULT 0,
+      next_review_at TIMESTAMPTZ,
+      canonical_key TEXT,
       last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
       PRIMARY KEY (user_id, concept_key)
+    )`,
+    // Time-to-understand + forgetting curve + canonical shadow id, for
+    // databases created before these columns existed. first_seen_at is added
+    // WITHOUT a default first (ADD COLUMN ... DEFAULT now() would stamp every
+    // existing row with the deploy time and the backfill would never fire),
+    // then future inserts get the default, then existing rows backfill from
+    // last_seen_at (the least-wrong available anchor), once.
+    `ALTER TABLE concept_mastery ADD COLUMN IF NOT EXISTS first_seen_at TIMESTAMPTZ`,
+    `ALTER TABLE concept_mastery ALTER COLUMN first_seen_at SET DEFAULT now()`,
+    `UPDATE concept_mastery SET first_seen_at = last_seen_at WHERE first_seen_at IS NULL`,
+    `ALTER TABLE concept_mastery ADD COLUMN IF NOT EXISTS review_stage INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE concept_mastery ADD COLUMN IF NOT EXISTS next_review_at TIMESTAMPTZ`,
+    `ALTER TABLE concept_mastery ADD COLUMN IF NOT EXISTS canonical_key TEXT`,
+    // Concepts that were already landed before the forgetting curve shipped
+    // get their first gentle re-check scheduled. review_stage = 0 guards this
+    // to run once: a concept that later completes the ladder holds stage 3.
+    `UPDATE concept_mastery SET next_review_at = now() + interval '3 days'
+      WHERE state = 'landed' AND next_review_at IS NULL AND review_stage = 0`,
+    `CREATE INDEX IF NOT EXISTS idx_comp_events_user ON comprehension_events(user_id, created_at)`,
+    `CREATE TABLE IF NOT EXISTS concept_canon (
+      canonical_key TEXT PRIMARY KEY,
+      label TEXT,
+      embedding JSONB,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
     )`,
   ]) {
     try {
@@ -1067,7 +1112,7 @@ export async function refundUsage(q: Queryable, userId: number, periodKey: strin
   );
 }
 
-// ---- Landing Signal storage (see ai.ts recordLanding) --------------------
+// ---- Landing Signal storage (see landing.ts recordLanding) ----------------
 
 import crypto from "crypto";
 
@@ -1111,14 +1156,20 @@ export interface ConceptMasteryRow {
   inferred_pass_count: number;
   last_pass_at: string | null;
   last_verdict: string | null;
+  first_seen_at: string | null;
+  review_stage: number;
+  next_review_at: string | null;
+  canonical_key: string | null;
   last_seen_at: string;
 }
 
+const MASTERY_COLS = `concept_key, concept_label, chapter_tag, state, probed_pass_count, struggle_count,
+            inferred_pass_count, last_pass_at, last_verdict, first_seen_at, review_stage, next_review_at,
+            canonical_key, last_seen_at`;
+
 export async function getConceptMastery(q: Queryable, userId: number, conceptKey: string): Promise<ConceptMasteryRow | null> {
   const { rows } = await q.query(
-    `SELECT concept_key, concept_label, chapter_tag, state, probed_pass_count, struggle_count,
-            inferred_pass_count, last_pass_at, last_verdict, last_seen_at
-       FROM concept_mastery WHERE user_id = $1 AND concept_key = $2`,
+    `SELECT ${MASTERY_COLS} FROM concept_mastery WHERE user_id = $1 AND concept_key = $2`,
     [userId, conceptKey]
   );
   return (rows[0] as ConceptMasteryRow) || null;
@@ -1126,16 +1177,54 @@ export async function getConceptMastery(q: Queryable, userId: number, conceptKey
 
 export async function listConceptMastery(q: Queryable, userId: number): Promise<ConceptMasteryRow[]> {
   const { rows } = await q.query(
-    `SELECT concept_key, concept_label, chapter_tag, state, probed_pass_count, struggle_count,
-            inferred_pass_count, last_pass_at, last_verdict, last_seen_at
-       FROM concept_mastery WHERE user_id = $1 ORDER BY last_seen_at DESC LIMIT 500`,
+    `SELECT ${MASTERY_COLS} FROM concept_mastery WHERE user_id = $1 ORDER BY last_seen_at DESC LIMIT 500`,
     [userId]
   );
   return rows as ConceptMasteryRow[];
 }
 
+/** Today's comprehension events (the session memory summary read). */
+export async function listComprehensionEventsSince(
+  q: Queryable,
+  userId: number,
+  sinceIso: string
+): Promise<{ concept_key: string; concept_label: string | null; verdict: string; trigger_type: string }[]> {
+  const { rows } = await q.query(
+    `SELECT concept_key, concept_label, verdict, trigger_type
+       FROM comprehension_events WHERE user_id = $1 AND created_at >= $2
+       ORDER BY created_at ASC LIMIT 500`,
+    [userId, sinceIso]
+  );
+  return rows as any[];
+}
+
+/** The global canonical-concept registry (see knowledge.ts canonicalizeConcept). */
+export async function canonAll(
+  q: Queryable
+): Promise<{ canonical_key: string; label: string | null; embedding: number[] | null }[]> {
+  const { rows } = await q.query(`SELECT canonical_key, label, embedding FROM concept_canon`);
+  return rows.map((r: any) => ({
+    canonical_key: r.canonical_key,
+    label: r.label,
+    embedding: typeof r.embedding === "string" ? JSON.parse(r.embedding) : r.embedding,
+  }));
+}
+
+export async function canonInsert(
+  q: Queryable,
+  canonicalKey: string,
+  label: string | null,
+  embedding: number[] | null
+): Promise<void> {
+  await q.query(
+    `INSERT INTO concept_canon (canonical_key, label, embedding) VALUES ($1, $2, $3)
+     ON CONFLICT (canonical_key) DO NOTHING`,
+    [canonicalKey, label, embedding ? JSON.stringify(embedding) : null]
+  );
+}
+
 /** Upsert a concept's derived state. Callers pass the already-decided new
- *  state and the counter deltas; the honesty rules live in ai.ts. */
+ *  state and the counter deltas; the honesty rules live in landing.ts. */
 export async function upsertConceptMastery(
   q: Queryable,
   userId: number,
@@ -1149,6 +1238,12 @@ export async function upsertConceptMastery(
     incStruggle?: number;
     incInferredPass?: number;
     stampPassNow?: boolean;
+    /** Forgetting curve: absolute retention stage (0..3). */
+    reviewStage?: number;
+    /** Forgetting curve: set next_review_at (ISO) or clear it (null). Omit to leave unchanged. */
+    nextReviewAt?: string | null;
+    /** Shadow canonical id (set once by the background canonicalizer). */
+    canonicalKey?: string;
   }
 ): Promise<void> {
   // Ensure the row exists, then apply deltas in one conditional UPDATE.
@@ -1168,6 +1263,9 @@ export async function upsertConceptMastery(
        struggle_count = struggle_count + $8,
        inferred_pass_count = inferred_pass_count + $9,
        last_pass_at = CASE WHEN $10 THEN now() ELSE last_pass_at END,
+       review_stage = COALESCE($11, review_stage),
+       next_review_at = CASE WHEN $12 THEN $13 ELSE next_review_at END,
+       canonical_key = COALESCE($14, canonical_key),
        last_seen_at = now(),
        updated_at = now()
      WHERE user_id = $1 AND concept_key = $2`,
@@ -1176,6 +1274,10 @@ export async function upsertConceptMastery(
       patch.state ?? null, patch.lastVerdict ?? null,
       patch.incProbedPass ?? 0, patch.incStruggle ?? 0, patch.incInferredPass ?? 0,
       patch.stampPassNow ? true : false,
+      patch.reviewStage ?? null,
+      patch.nextReviewAt !== undefined,
+      patch.nextReviewAt ?? null,
+      patch.canonicalKey ?? null,
     ]
   );
 }

@@ -22,9 +22,11 @@ import {
   recordComprehensionEvent,
   upsertConceptMastery,
   getConceptMastery,
+  type ConceptMasteryRow,
   type LandingVerdict,
 } from "./db.js";
-import { gradeStudentCheck, type CheckGrade } from "./knowledge.js";
+import { gradeStudentCheck, canonicalizeConcept, type CheckGrade } from "./knowledge.js";
+import { istDateKey } from "./subscription.js";
 
 export interface Trailer {
   prev: string | null;
@@ -40,6 +42,13 @@ export interface Trailer {
  *  and the reply with the marker removed. Tolerant of missing/reordered
  *  fields: a malformed marker fails open to null (no positive is ever minted
  *  from a marker we could not parse). */
+const FIELD_RX = Object.fromEntries(
+  ["prev", "intent", "echo", "new", "label", "chap", "check"].map((name) => [
+    name,
+    { quoted: new RegExp(name + '="([^"]*)"'), bare: new RegExp(name + "=([^\\s⟧]+)") },
+  ])
+) as Record<string, { quoted: RegExp; bare: RegExp }>;
+
 export function parseTrailer(text: string): { trailer: Trailer | null; cleaned: string } {
   if (!text) return { trailer: null, cleaned: text };
   // The marker is the last ⟦CFY ... ⟧ block; strip everything from it on.
@@ -48,10 +57,12 @@ export function parseTrailer(text: string): { trailer: Trailer | null; cleaned: 
   const raw = m[0];
   const cleaned = text.slice(0, m.index).replace(/\s+$/, "");
   const field = (name: string): string | null => {
-    // key="quoted value" OR key=barevalue
-    const q = raw.match(new RegExp(name + '="([^"]*)"'));
+    // key="quoted value" OR key=barevalue (precompiled per field name: this
+    // parser runs on every quick-mode answer).
+    const rx = FIELD_RX[name];
+    const q = raw.match(rx.quoted);
     if (q) return q[1].trim();
-    const b = raw.match(new RegExp(name + "=([^\\s⟧]+)"));
+    const b = raw.match(rx.bare);
     return b ? b[1].trim() : null;
   };
   const none = (v: string | null): string | null => (!v || v.toLowerCase() === "none" ? null : v);
@@ -133,6 +144,30 @@ export function isSpacedReady(lastPassAt: string | null, now = new Date()): bool
   return !sameDay(lastPassAt, now);
 }
 
+/** The forgetting-curve ladder: a landed concept gets one gentle re-check at
+ *  3, 7, and 21 days after its latest pass, then rests for good. */
+export const REVIEW_INTERVAL_DAYS = [3, 7, 21] as const;
+
+export function reviewDueIso(stage: number, nowMs = Date.now()): string | null {
+  const days = REVIEW_INTERVAL_DAYS[stage];
+  return days ? new Date(nowMs + days * 24 * 60 * 60 * 1000).toISOString() : null;
+}
+
+/** Shared eligibility for the Ready-to-Land queue and the confirm endpoint:
+ *  "confirm" = practiced, one pass on an earlier day (a PASS today lands it);
+ *  "refresh" = landed, its forgetting-curve re-check has come due.
+ *  Null = not offerable right now. */
+export function confirmKind(
+  row: Pick<ConceptMasteryRow, "state" | "last_pass_at" | "next_review_at">,
+  now = new Date()
+): "confirm" | "refresh" | null {
+  if (!row.last_pass_at || !isSpacedReady(row.last_pass_at, now)) return null;
+  if (row.state === "practiced") return "confirm";
+  if (row.state === "landed" && row.next_review_at && new Date(row.next_review_at).getTime() <= now.getTime())
+    return "refresh";
+  return null;
+}
+
 function getPosedCheck(conversationId: string | null): PosedCheck | null {
   if (!conversationId) return null;
   const c = posedChecks.get(conversationId);
@@ -146,15 +181,12 @@ function getPosedCheck(conversationId: string | null): PosedCheck | null {
 
 // "Same day" for the spaced-confirmation rule uses the INDIA calendar day, the
 // same boundary every other day in this product uses (trial reset, streak,
-// usage counters). A UTC boundary would let an 11pm-then-1am IST pair count as
-// two different days when it is really one late-night IST session.
-const IST_OFFSET_MS = 5.5 * 60 * 60 * 1000;
-function istDayKey(ms: number): string {
-  return new Date(ms + IST_OFFSET_MS).toISOString().slice(0, 10);
-}
+// usage counters), via the shared istDateKey. A UTC boundary would let an
+// 11pm-then-1am IST pair count as two different days when it is really one
+// late-night IST session.
 function sameDay(aIso: string | null, now = new Date()): boolean {
   if (!aIso) return false;
-  return istDayKey(new Date(aIso).getTime()) === istDayKey(now.getTime());
+  return istDateKey(new Date(aIso).getTime()) === istDateKey(now.getTime());
 }
 
 export interface RecordLandingArgs {
@@ -208,10 +240,17 @@ export async function recordLanding(args: RecordLandingArgs): Promise<void> {
   };
 
   // A negative never erases a spaced-confirmed 'landed'; it just logs the event
-  // and bumps struggle so the UI can surface "worth another look".
+  // and bumps struggle so the UI can surface "worth another look". For a landed
+  // concept the next forgetting-curve re-check also moves out a few days, so a
+  // hard day never turns into a daily nag.
   const demoteUnlessLanded = async (): Promise<Parameters<typeof upsertConceptMastery>[3]> => {
     const cur = prevKey ? await getConceptMastery(q, userId, prevKey) : null;
-    return { incStruggle: 1, state: cur?.state === "landed" ? "landed" : "working_on_it" };
+    const landed = cur?.state === "landed";
+    return {
+      incStruggle: 1,
+      state: landed ? "landed" : "working_on_it",
+      ...(landed ? { nextReviewAt: reviewDueIso(0) } : {}),
+    };
   };
 
   try {
@@ -246,16 +285,34 @@ export async function recordLanding(args: RecordLandingArgs): Promise<void> {
         const spaced = priorPass >= 1 && !sameDay(cur?.last_pass_at ?? null);
         // First pass -> practiced. A later-day second pass -> landed. A pass on
         // something already landed stays landed (never regress a real win).
-        const nextState = spaced || cur?.state === "landed" ? "landed" : "practiced";
+        const wasLanded = cur?.state === "landed";
+        const nextState = spaced || wasLanded ? "landed" : "practiced";
+        // Forgetting curve: a fresh landing schedules the first re-check (+3d).
+        // A pass on an already-landed concept climbs the ladder (7d, 21d, rest)
+        // ONLY when its scheduled re-check was actually due: an organic extra
+        // pass minutes after landing must not fast-forward the spacing.
+        const reviewDue =
+          wasLanded && !!cur?.next_review_at && new Date(cur.next_review_at).getTime() <= Date.now();
+        const stage = wasLanded ? (cur?.review_stage ?? 0) + 1 : 0;
         await emit("understood", "high", "check_pass", "check", {
           incProbedPass: 1,
           state: nextState,
           stampPassNow: true,
+          ...(nextState === "landed" && (!wasLanded || reviewDue)
+            ? { reviewStage: stage, nextReviewAt: reviewDueIso(stage) }
+            : {}),
         });
         return;
       }
       if (grade === "partial") {
-        await emit("partial", "high", "check_partial", "check", { state: "working_on_it" });
+        // Partial keeps the never-demote-landed rule: a twice-verified win is
+        // not erased by one wobbly retention answer, it just re-checks sooner.
+        const cur = await getConceptMastery(q, userId, prevKey!);
+        const landed = cur?.state === "landed";
+        await emit("partial", "high", "check_partial", "check", {
+          state: landed ? "landed" : "working_on_it",
+          ...(landed ? { nextReviewAt: reviewDueIso(0) } : {}),
+        });
         return;
       }
       if (grade === "fail") {
@@ -302,5 +359,8 @@ export async function recordLanding(args: RecordLandingArgs): Promise<void> {
   } finally {
     // Remember THIS turn's posed check for next turn, regardless of the above.
     if (trailer) rememberPosedCheck(conversationId, trailer);
+    // Shadow canonical id, in the background (recordLanding already runs after
+    // the response; canonicalizeConcept never throws and fails open).
+    if (prevKey) void canonicalizeConcept(q, userId, prevKey, prevLabel);
   }
 }
