@@ -30,8 +30,24 @@ import {
   ensureDefaultConversation,
   rowToUser,
   DEFAULT_CHAPTERS,
+  setEmailVerified,
+  updatePasswordHash,
+  insertAuthCode,
+  authCodeThrottle,
+  verifyAuthCode,
 } from "./db.js";
 import { getEntitlement, istDateKey } from "./subscription.js";
+import {
+  generateOtp,
+  hashOtp,
+  timingSafeEqualHex,
+  OTP_TTL_MIN,
+  OTP_MAX_ATTEMPTS,
+  OTP_RESEND_COOLDOWN_SEC,
+  OTP_MAX_PER_HOUR,
+  type OtpPurpose,
+} from "./otp.js";
+import { sendVerifyCode, sendResetCode, sendGoogleOnlyNotice } from "./mailer.js";
 
 /** The account payload sent to the client: profile + chapters + live plan/usage. */
 async function accountPayload(row: any) {
@@ -60,11 +76,12 @@ if (!GOOGLE_CLIENT_ID) {
   console.warn("[Auth] GOOGLE_CLIENT_ID not set: 'Continue with Google' is disabled until it is configured.");
 }
 
-export function signToken(userId: number, email: string): string {
-  return jwt.sign({ userId, email }, JWT_SECRET, { expiresIn: TOKEN_TTL });
+export function signToken(userId: number, email: string, tokenVersion = 0): string {
+  return jwt.sign({ userId, email, tokenVersion }, JWT_SECRET, { expiresIn: TOKEN_TTL });
 }
 
-/** Verify a raw token string (used by the WebSocket upgrade). */
+/** Verify a raw token string (used by the WebSocket upgrade). Version is not
+ *  enforced here: WS reconnects constantly and each reconnect re-runs this. */
 export function userIdFromToken(token: string | null): number | null {
   if (!token) return null;
   try {
@@ -75,17 +92,89 @@ export function userIdFromToken(token: string | null): number | null {
   }
 }
 
-/** Express middleware: require a valid Bearer JWT. */
-export function requireAuth(req: Request, res: Response, next: NextFunction) {
+/**
+ * token_version enforcement lets a password reset evict older sessions. Reading
+ * it from the DB on every authenticated request would add a query to a path
+ * that currently does none, so we cache it in-process with a short TTL: a reset
+ * on THIS instance busts the cache immediately (see bumpTokenVersionCache); on
+ * another instance the stale session survives at most CACHE_TTL_MS. Documented,
+ * bounded lag — acceptable for single/small-fleet deployments.
+ */
+const TOKEN_VERSION_TTL_MS = 30_000;
+const tokenVersionCache = new Map<number, { version: number; expiresAt: number }>();
+
+async function currentTokenVersion(userId: number): Promise<number> {
+  const hit = tokenVersionCache.get(userId);
+  if (hit && hit.expiresAt > Date.now()) return hit.version;
+  try {
+    const { rows } = await pool.query(`SELECT token_version FROM users WHERE id = $1`, [userId]);
+    const version = rows[0] ? Number(rows[0].token_version || 0) : 0;
+    tokenVersionCache.set(userId, { version, expiresAt: Date.now() + TOKEN_VERSION_TTL_MS });
+    return version;
+  } catch {
+    // DB blip: don't turn it into a mass logout. Trust the token this time
+    // (the downstream route will fail on its own if the DB is truly down).
+    return -1;
+  }
+}
+
+/** Refresh the cache right after a version bump so the resetting instance
+ *  enforces the new version with zero lag. */
+export function bumpTokenVersionCache(userId: number, version: number) {
+  tokenVersionCache.set(userId, { version, expiresAt: Date.now() + TOKEN_VERSION_TTL_MS });
+}
+
+/** Express middleware: require a valid Bearer JWT whose version is current. */
+export async function requireAuth(req: Request, res: Response, next: NextFunction) {
   const header = req.headers.authorization || "";
   const token = header.startsWith("Bearer ") ? header.slice(7) : null;
-  const userId = userIdFromToken(token);
+  if (!token) return res.status(401).json({ error: "Please sign in to continue." });
+  let payload: { userId?: number; tokenVersion?: number };
+  try {
+    payload = jwt.verify(token, JWT_SECRET) as any;
+  } catch {
+    return res.status(401).json({ error: "Please sign in to continue." });
+  }
+  const userId = payload?.userId;
   if (!userId) return res.status(401).json({ error: "Please sign in to continue." });
+
+  // Backward-compat: tokens minted before token_version existed carry no claim.
+  // Treat a missing claim as 0 and reject ONLY when the claim is strictly older
+  // than the DB — never fail closed on absence (that would 401 the whole base).
+  const claimVersion = Number(payload.tokenVersion ?? 0);
+  const current = await currentTokenVersion(userId);
+  if (current >= 0 && claimVersion < current) {
+    return res.status(401).json({ error: "Your session ended for your security. Please sign in again." });
+  }
   (req as any).userId = userId;
   next();
 }
 
 export const authRouter = Router();
+
+/**
+ * Generate + store + email a one-time code. Best-effort: callers fire-and-forget
+ * so a slow or failed email never blocks (or changes the timing of) the request.
+ * The plaintext code exists only here and in the email; only its HMAC is stored.
+ */
+async function issueCode(userId: number | null, email: string, purpose: OtpPurpose): Promise<void> {
+  try {
+    const code = generateOtp();
+    const expiresAtIso = new Date(Date.now() + OTP_TTL_MIN * 60_000).toISOString();
+    await insertAuthCode(pool, {
+      userId,
+      email,
+      purpose,
+      codeHash: hashOtp(code),
+      expiresAtIso,
+      maxAttempts: OTP_MAX_ATTEMPTS,
+    });
+    if (purpose === "email_verify") await sendVerifyCode(email, code, OTP_TTL_MIN);
+    else await sendResetCode(email, code, OTP_TTL_MIN);
+  } catch (e: any) {
+    console.error(`[Auth] issueCode(${purpose}) failed:`, e?.message);
+  }
+}
 
 // --- Sign up: collect the full student profile in one go ---
 authRouter.post("/auth/signup", async (req: Request, res: Response) => {
@@ -131,7 +220,10 @@ authRouter.post("/auth/signup", async (req: Request, res: Response) => {
       chapters: DEFAULT_CHAPTERS,
     });
 
-    const token = signToken(row.id, row.email);
+    const token = signToken(row.id, row.email, row.token_version ?? 0);
+    // Fire-and-forget the verification email: signup succeeds instantly (soft
+    // gate) and a failed/slow send never blocks the student from starting.
+    void issueCode(row.id, row.email, "email_verify");
     res.status(201).json({ token, user: await accountPayload(row) });
   } catch (err: any) {
     // Unique-violation safety net (race with the existence check).
@@ -165,7 +257,7 @@ authRouter.post("/auth/login", async (req: Request, res: Response) => {
     if (!row || !(await bcrypt.compare(String(password), row.password_hash))) {
       return res.status(401).json({ error: "Incorrect email or password." });
     }
-    const token = signToken(row.id, row.email);
+    const token = signToken(row.id, row.email, row.token_version ?? 0);
     res.json({ token, user: await accountPayload(row) });
   } catch (err) {
     console.error("Login error:", err);
@@ -206,7 +298,7 @@ authRouter.post("/auth/google", async (req: Request, res: Response) => {
       name: (payload.name || payload.given_name || "Student").trim(),
     });
 
-    const token = signToken(row.id, row.email);
+    const token = signToken(row.id, row.email, row.token_version ?? 0);
     res.json({ token, user: await accountPayload(row) });
   } catch (err: any) {
     // Unique-violation safety net (concurrent first sign-ins for one identity).
@@ -215,6 +307,116 @@ authRouter.post("/auth/google", async (req: Request, res: Response) => {
     }
     console.error("Google auth error:", err);
     res.status(500).json({ error: "Could not sign you in with Google. Please try again." });
+  }
+});
+
+// --- Forgot password: request a reset code ---
+// Enumeration-safe: ALWAYS returns the same body, and does the lookup + email
+// out of band so response timing never reveals whether the account exists.
+authRouter.post("/auth/forgot-password", async (req: Request, res: Response) => {
+  const email = String(req.body?.email || "").trim();
+  const who = email.toLowerCase();
+  res.json({ ok: true });
+  if (!/^\S+@\S+\.\S+$/.test(email)) return;
+  // Throttle the WORK (not the response): bombing a victim's inbox / burning
+  // send quota is the abuse. Per-IP and per-target-email, hour windows.
+  if (!rateLimit(`forgot:ip:${req.ip}`, 10, 3_600_000) || !rateLimit(`forgot:email:${who}`, 5, 3_600_000)) return;
+  void (async () => {
+    try {
+      const row = await getUserByEmail(pool, who);
+      if (!row) return; // no account → send nothing (silent)
+      if (!row.password_hash) return void sendGoogleOnlyNotice(row.email); // Google-only account
+      // DB-backed hourly cap survives a limiter reset / second instance.
+      const { countLastHour } = await authCodeThrottle(pool, who, "password_reset");
+      if (countLastHour >= OTP_MAX_PER_HOUR) return;
+      await issueCode(row.id, row.email, "password_reset");
+    } catch (e: any) {
+      console.error("forgot-password send error:", e?.message);
+    }
+  })();
+});
+
+// --- Reset password: verify code, set new password, auto-sign-in ---
+authRouter.post("/auth/reset-password", async (req: Request, res: Response) => {
+  try {
+    const email = String(req.body?.email || "").trim().toLowerCase();
+    const code = String(req.body?.code || "").trim();
+    const newPassword = String(req.body?.password || "");
+    if (!email || !code) return res.status(400).json({ error: "Enter the code we emailed you." });
+    if (newPassword.length < 6) return res.status(400).json({ error: "Password must be at least 6 characters." });
+    if (!rateLimit(`reset:ip:${req.ip}`, 20, 3_600_000) || !rateLimit(`reset:email:${email}`, 10, 3_600_000)) {
+      return res.status(429).json({ error: "Too many tries. Take a breath and try again in a little while. 🌱" });
+    }
+    const outcome = await verifyAuthCode(email, "password_reset", hashOtp(code), timingSafeEqualHex);
+    // One generic message for every failure (no wrong-vs-expired oracle).
+    const invalid = () => res.status(400).json({ error: "That code is invalid or has expired. Request a new one." });
+    if (!outcome.ok || !outcome.userId) return invalid();
+
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+    const newVersion = await updatePasswordHash(pool, outcome.userId, passwordHash);
+    if (newVersion == null) return invalid();
+    // Evict older sessions immediately on this instance.
+    bumpTokenVersionCache(outcome.userId, newVersion);
+    const row = await getUserById(pool, outcome.userId);
+    const token = signToken(row.id, row.email, row.token_version ?? newVersion);
+    res.json({ token, user: await accountPayload(row) });
+  } catch (err) {
+    console.error("Reset password error:", err);
+    res.status(500).json({ error: "Could not reset your password. Please try again." });
+  }
+});
+
+// --- Email verification: (re)send a code to the signed-in user ---
+authRouter.post("/auth/verify-email/send", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const uid = (req as any).userId as number;
+    const row = await getUserById(pool, uid);
+    if (!row) return res.status(404).json({ error: "User not found." });
+    if (row.email_verified === true) return res.json({ ok: true, alreadyVerified: true });
+    const { lastCreatedAtMs, countLastHour } = await authCodeThrottle(pool, row.email, "email_verify");
+    const sinceLastSec = lastCreatedAtMs ? (Date.now() - lastCreatedAtMs) / 1000 : Infinity;
+    if (sinceLastSec < OTP_RESEND_COOLDOWN_SEC) {
+      return res.status(429).json({ error: "Hang on a few seconds before asking for a new code.", retryAfterSec: Math.ceil(OTP_RESEND_COOLDOWN_SEC - sinceLastSec) });
+    }
+    if (countLastHour >= OTP_MAX_PER_HOUR) {
+      return res.status(429).json({ error: "You've asked for several codes recently. Please try again a little later." });
+    }
+    await issueCode(uid, row.email, "email_verify");
+    res.json({ ok: true, cooldownSec: OTP_RESEND_COOLDOWN_SEC });
+  } catch (err) {
+    console.error("verify-email send error:", err);
+    res.status(500).json({ error: "Could not send a verification code. Please try again." });
+  }
+});
+
+// --- Email verification: check the code ---
+authRouter.post("/auth/verify-email", requireAuth, async (req: Request, res: Response) => {
+  try {
+    const uid = (req as any).userId as number;
+    const code = String(req.body?.code || "").trim();
+    if (!code) return res.status(400).json({ error: "Enter the code we emailed you." });
+    if (!rateLimit(`verify:uid:${uid}`, 15, 3_600_000)) {
+      return res.status(429).json({ error: "Too many tries. Please wait a little and try again." });
+    }
+    const row = await getUserById(pool, uid);
+    if (!row) return res.status(404).json({ error: "User not found." });
+    if (row.email_verified === true) return res.json({ user: await accountPayload(row) });
+
+    const outcome = await verifyAuthCode(row.email, "email_verify", hashOtp(code), timingSafeEqualHex);
+    if (!outcome.ok) {
+      // The user owns this account, so distinct copy is safe (helps completion).
+      const msg =
+        outcome.reason === "wrong" && typeof outcome.attemptsLeft === "number"
+          ? `That code isn't right — ${outcome.attemptsLeft} ${outcome.attemptsLeft === 1 ? "try" : "tries"} left.`
+          : "That code is invalid or has expired. Tap resend for a new one.";
+      return res.status(400).json({ error: msg, reason: outcome.reason });
+    }
+    await setEmailVerified(pool, uid, true);
+    const fresh = await getUserById(pool, uid);
+    res.json({ user: await accountPayload(fresh) });
+  } catch (err) {
+    console.error("verify-email error:", err);
+    res.status(500).json({ error: "Could not verify your email. Please try again." });
   }
 });
 

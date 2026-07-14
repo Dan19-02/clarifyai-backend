@@ -6,6 +6,7 @@ import cors from "cors";
 import helmet from "helmet";
 import http from "http";
 import { initDb, dbMode } from "./db.js";
+import { mailerStatus } from "./mailer.js";
 import { authRouter } from "./auth.js";
 import { aiRouter, attachLiveWebSocket } from "./ai.js";
 import { billingRouter, razorpayWebhookHandler } from "./billing.js";
@@ -60,7 +61,15 @@ app.use(express.urlencoded({ extended: true, limit: "1mb" }));
 
 // db reports which engine is live ("postgres" | "memory") so a production
 // instance that silently lost its real database is detectable from outside.
-app.get("/api/health", (_req, res) => res.json({ ok: true, db: dbMode }));
+app.get("/api/health", (_req, res) =>
+  res.json({
+    ok: true,
+    db: dbMode,
+    // Email is the only channel for verification/reset; surface it so a dead or
+    // unconfigured provider is detectable from outside (not just via tickets).
+    mail: { configured: mailerStatus.configured, sent: mailerStatus.sent, failed: mailerStatus.failed, lastError: mailerStatus.lastError || undefined },
+  })
+);
 app.use("/api", authRouter);
 app.use("/api", billingRouter);
 app.use("/api", notebookRouter);

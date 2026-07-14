@@ -149,9 +149,34 @@ CREATE TABLE IF NOT EXISTS users (
   trial_ends_at TIMESTAMPTZ,
   plan_started_at TIMESTAMPTZ,
   plan_expires_at TIMESTAMPTZ,
+  -- Email ownership. Fresh DBs default new rows to false; the migration
+  -- grandfathers every PRE-EXISTING account to true so nobody is locked out.
+  -- Google accounts are created with true (Google already proved the email).
+  email_verified BOOLEAN NOT NULL DEFAULT false,
+  -- Bumped on every password reset. Embedded in the JWT and checked by
+  -- requireAuth, so a reset evicts any session minted with an older version.
+  token_version INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- One-time codes for email verification + password reset (unified, purpose-
+-- discriminated). We store HMAC(code) not the code; consumed_at makes a code
+-- single-use; attempts caps guessing. email is denormalized so the reset flow
+-- stays enumeration-safe and survives a concurrent user delete.
+CREATE TABLE IF NOT EXISTS auth_codes (
+  id SERIAL PRIMARY KEY,
+  user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+  email TEXT NOT NULL,
+  purpose TEXT NOT NULL,
+  code_hash TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  expires_at TIMESTAMPTZ NOT NULL,
+  consumed_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_auth_codes_email_purpose ON auth_codes(email, purpose, created_at);
 
 -- Per-question usage counters. period_key is 'd:YYYY-MM-DD' for the daily trial
 -- quota (reset midnight IST) or 'p:<pass-start-ms>' for a paid monthly pass, so
@@ -339,6 +364,33 @@ export async function runMigrations(q: Queryable = pool): Promise<void> {
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS trial_ends_at TIMESTAMPTZ`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_started_at TIMESTAMPTZ`,
     `ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_expires_at TIMESTAMPTZ`,
+    // Email verification, for accounts created before it shipped. Added WITHOUT
+    // a default first (ADD COLUMN ... DEFAULT false would flag every existing
+    // account unverified in one shot), then GRANDFATHER all pre-existing rows to
+    // true, THEN set the default so future signups start unverified. We stop
+    // short of SET NOT NULL on purpose (like first_seen_at): it would force a
+    // full-table ACCESS EXCLUSIVE scan on the boot path that blocks listen, and
+    // createUser/createGoogleUser always write the column explicitly anyway.
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN`,
+    `UPDATE users SET email_verified = true WHERE email_verified IS NULL`,
+    `ALTER TABLE users ALTER COLUMN email_verified SET DEFAULT false`,
+    // Session-eviction counter for password reset. Constant default = a
+    // metadata-only add on modern Postgres (no table rewrite); existing rows = 0.
+    `ALTER TABLE users ADD COLUMN IF NOT EXISTS token_version INTEGER NOT NULL DEFAULT 0`,
+    // One-time codes (verification + reset), for databases created before this.
+    `CREATE TABLE IF NOT EXISTS auth_codes (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      email TEXT NOT NULL,
+      purpose TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      max_attempts INTEGER NOT NULL DEFAULT 5,
+      expires_at TIMESTAMPTZ NOT NULL,
+      consumed_at TIMESTAMPTZ,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )`,
+    `CREATE INDEX IF NOT EXISTS idx_auth_codes_email_purpose ON auth_codes(email, purpose, created_at)`,
     // Existing early-access accounts (created before billing shipped) get a
     // FRESH week from the day this code first runs, honouring the "free while
     // in early access, plans switch on at launch" promise. Runs once per
@@ -416,6 +468,7 @@ export function rowToUser(row: any) {
   return {
     id: row.id,
     email: row.email,
+    emailVerified: row.email_verified === true,
     profile: {
       name: row.name,
       board: row.board,
@@ -449,8 +502,10 @@ const SIGNUP_TRIAL_DAYS = 7;
 export async function createUser(q: Queryable, u: NewUser) {
   const trialEndsAt = new Date(Date.now() + SIGNUP_TRIAL_DAYS * 24 * 60 * 60 * 1000).toISOString();
   const { rows } = await q.query(
-    `INSERT INTO users (email, password_hash, name, board, grade, language, preferred_analogy, exam_goals, confidence_level, chapters, plan, trial_ends_at)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'trial',$11)
+    // email_verified defaults to false, but set it explicitly so a new account
+    // is never left ambiguous regardless of when the column default landed.
+    `INSERT INTO users (email, password_hash, name, board, grade, language, preferred_analogy, exam_goals, confidence_level, chapters, plan, trial_ends_at, email_verified)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'trial',$11, false)
      RETURNING *`,
     [
       u.email.toLowerCase(),
@@ -488,8 +543,10 @@ export async function getUserByGoogleSub(q: Queryable, sub: string) {
 
 /** Link a Google identity to an existing (email/password) account. */
 export async function linkGoogleSub(q: Queryable, id: number, sub: string) {
+  // Linking Google to an existing email/password account also verifies the
+  // email: Google just proved the student controls that inbox.
   const { rows } = await q.query(
-    `UPDATE users SET google_sub = $2, updated_at = now() WHERE id = $1 RETURNING *`,
+    `UPDATE users SET google_sub = $2, email_verified = true, updated_at = now() WHERE id = $1 RETURNING *`,
     [id, sub]
   );
   return rows[0] || null;
@@ -505,8 +562,10 @@ export interface NewGoogleUser {
 export async function createGoogleUser(q: Queryable, u: NewGoogleUser) {
   const trialEndsAt = new Date(Date.now() + SIGNUP_TRIAL_DAYS * 24 * 60 * 60 * 1000).toISOString();
   const { rows } = await q.query(
-    `INSERT INTO users (email, password_hash, google_sub, name, board, grade, language, preferred_analogy, exam_goals, confidence_level, chapters, plan, trial_ends_at)
-     VALUES ($1, NULL, $2, $3, 'CBSE', '11th Grade', 'Hinglish', 'Daily Life', '', 3, $4, 'trial', $5)
+    // email_verified = true: Google only returns identities with a verified email
+    // (auth.ts rejects email_verified === false), so there is nothing to re-prove.
+    `INSERT INTO users (email, password_hash, google_sub, name, board, grade, language, preferred_analogy, exam_goals, confidence_level, chapters, plan, trial_ends_at, email_verified)
+     VALUES ($1, NULL, $2, $3, 'CBSE', '11th Grade', 'Hinglish', 'Daily Life', '', 3, $4, 'trial', $5, true)
      RETURNING *`,
     [u.email.toLowerCase(), u.googleSub, u.name || "Student", JSON.stringify(DEFAULT_CHAPTERS), trialEndsAt]
   );
@@ -566,6 +625,120 @@ export async function updateUser(q: Queryable, id: number, p: ProfileUpdate) {
     ]
   );
   return rows[0] || null;
+}
+
+// ---- Email verification + password reset ----
+
+/** Flip a user's email_verified flag (verification success, or a reset — which
+ *  proves inbox control too). */
+export async function setEmailVerified(q: Queryable, userId: number, verified: boolean): Promise<void> {
+  await q.query(`UPDATE users SET email_verified = $2, updated_at = now() WHERE id = $1`, [userId, verified]);
+}
+
+/**
+ * Set a new password AND bump token_version in one statement, so every session
+ * minted before the reset (including a stolen one) is evicted. A reset also
+ * verifies the email — the student just proved they control the inbox. Returns
+ * the new token_version so the caller can mint a fresh, still-valid session.
+ */
+export async function updatePasswordHash(q: Queryable, userId: number, passwordHash: string): Promise<number | null> {
+  const { rows } = await q.query(
+    `UPDATE users SET password_hash = $2, token_version = token_version + 1,
+       email_verified = true, updated_at = now()
+     WHERE id = $1 RETURNING token_version`,
+    [userId, passwordHash]
+  );
+  return rows[0] ? Number(rows[0].token_version) : null;
+}
+
+export interface NewAuthCode {
+  userId: number | null;
+  email: string;
+  purpose: string;
+  codeHash: string;
+  expiresAtIso: string;
+  maxAttempts: number;
+}
+
+/**
+ * Issue a fresh code, first retiring any older unconsumed code for the same
+ * (email, purpose) so only the newest is ever valid (single active code).
+ */
+export async function insertAuthCode(q: Queryable, c: NewAuthCode): Promise<void> {
+  await q.query(
+    `UPDATE auth_codes SET consumed_at = now()
+     WHERE email = $1 AND purpose = $2 AND consumed_at IS NULL`,
+    [c.email.toLowerCase(), c.purpose]
+  );
+  await q.query(
+    `INSERT INTO auth_codes (user_id, email, purpose, code_hash, expires_at, max_attempts)
+     VALUES ($1,$2,$3,$4,$5,$6)`,
+    [c.userId, c.email.toLowerCase(), c.purpose, c.codeHash, c.expiresAtIso, c.maxAttempts]
+  );
+}
+
+/** Send-throttle inputs: newest issue time + how many codes went out this hour,
+ *  both DB-backed so a limiter reset or a second instance cannot reopen them. */
+export async function authCodeThrottle(
+  q: Queryable,
+  email: string,
+  purpose: string
+): Promise<{ lastCreatedAtMs: number | null; countLastHour: number }> {
+  const { rows } = await q.query(
+    `SELECT max(created_at) AS last, count(*) FILTER (WHERE created_at > now() - interval '1 hour') AS n
+     FROM auth_codes WHERE email = $1 AND purpose = $2`,
+    [email.toLowerCase(), purpose]
+  );
+  const last = rows[0]?.last ? new Date(rows[0].last).getTime() : null;
+  return { lastCreatedAtMs: last, countLastHour: Number(rows[0]?.n || 0) };
+}
+
+/** Flat shape (not a discriminated union): the project runs with strict:false,
+ *  where union narrowing on `ok` is unreliable, so every field is just optional
+ *  and callers branch on `.ok`. */
+export interface VerifyOutcome {
+  ok: boolean;
+  userId?: number | null;
+  email?: string;
+  reason?: "no_code" | "used" | "expired" | "locked" | "wrong";
+  attemptsLeft?: number;
+}
+
+/**
+ * Atomically check-and-consume the newest code for (email, purpose). The whole
+ * read → compare → (consume | increment) runs inside one transaction with the
+ * row locked (SELECT ... FOR UPDATE), so N concurrent guesses serialize: the
+ * attempt counter can't be lost-updated past the cap and a correct code can be
+ * consumed exactly once. `codeHash` is the HMAC of the submitted code.
+ */
+export async function verifyAuthCode(
+  email: string,
+  purpose: string,
+  codeHash: string,
+  compare: (storedHash: string, submittedHash: string) => boolean,
+  p: any = pool
+): Promise<VerifyOutcome> {
+  return withTransaction<VerifyOutcome>(async (tx): Promise<VerifyOutcome> => {
+    const { rows } = await tx.query(
+      `SELECT id, user_id, email, code_hash, attempts, max_attempts, expires_at, consumed_at
+       FROM auth_codes WHERE email = $1 AND purpose = $2
+       ORDER BY created_at DESC LIMIT 1
+       FOR UPDATE`,
+      [email.toLowerCase(), purpose]
+    );
+    const row = rows[0];
+    if (!row) return { ok: false, reason: "no_code" };
+    if (row.consumed_at) return { ok: false, reason: "used" };
+    if (new Date(row.expires_at).getTime() < Date.now()) return { ok: false, reason: "expired" };
+    if (row.attempts >= row.max_attempts) return { ok: false, reason: "locked" };
+
+    if (!compare(String(row.code_hash), codeHash)) {
+      await tx.query(`UPDATE auth_codes SET attempts = attempts + 1 WHERE id = $1`, [row.id]);
+      return { ok: false, reason: "wrong", attemptsLeft: Math.max(0, row.max_attempts - (row.attempts + 1)) };
+    }
+    await tx.query(`UPDATE auth_codes SET consumed_at = now(), attempts = attempts + 1 WHERE id = $1`, [row.id]);
+    return { ok: true, userId: row.user_id ?? null, email: row.email };
+  }, p);
 }
 
 // ---- Usage metering (one credit per new question) ----
