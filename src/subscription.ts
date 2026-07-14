@@ -216,6 +216,14 @@ export interface MeterResult {
   ok: boolean;
   reason?: MeterReason;
   entitlement: Entitlement;
+  /**
+   * Did THIS call actually spend a credit? True only on a real charge; false on
+   * a dedup paired-retry passthrough, no-access, or quota block. Callers that
+   * refund (e.g. on a client disconnect before the answer arrives) must gate on
+   * this, never on ok, so a passthrough or a blocked ask is never refunded a
+   * credit it did not spend.
+   */
+  charged: boolean;
 }
 
 // One "ask" can reach the server twice: the client tries /chat/stream first and,
@@ -262,7 +270,7 @@ export async function meterNewQuestion(q: Queryable, row: any, message: string):
   // through without charging again and without re-checking the quota, because the
   // credit was already spent on the first call.
   if (hasText && chargedRecently(row.id, message)) {
-    return { ok: true, entitlement: await getEntitlement(q, row) };
+    return { ok: true, charged: false, entitlement: await getEntitlement(q, row) };
   }
 
   // Reserve the dedup key BEFORE the first await: two concurrent identical
@@ -274,7 +282,7 @@ export async function meterNewQuestion(q: Queryable, row: any, message: string):
     const ent = await getEntitlement(q, row);
     if (!ent.active) {
       if (hasText) unmarkCharged(row.id, message);
-      return { ok: false, reason: "no_access", entitlement: ent };
+      return { ok: false, charged: false, reason: "no_access", entitlement: ent };
     }
 
     // chargeUsage enforces the limit inside one atomic statement, so concurrent
@@ -282,9 +290,9 @@ export async function meterNewQuestion(q: Queryable, row: any, message: string):
     const newUsed = await chargeUsage(q, row.id, ent.periodKey, ent.limit);
     if (newUsed == null) {
       if (hasText) unmarkCharged(row.id, message);
-      return { ok: false, reason: "quota", entitlement: resolveEntitlement(row, ent.limit ?? ent.used) };
+      return { ok: false, charged: false, reason: "quota", entitlement: resolveEntitlement(row, ent.limit ?? ent.used) };
     }
-    return { ok: true, entitlement: resolveEntitlement(row, newUsed) };
+    return { ok: true, charged: true, entitlement: resolveEntitlement(row, newUsed) };
   } catch (err) {
     if (hasText) unmarkCharged(row.id, message);
     throw err;
@@ -315,7 +323,7 @@ export async function meterNewQuestionByUserId(
   if (!row) {
     // Should not happen (the JWT was valid), but fail closed rather than free.
     const empty = resolveEntitlement({ plan: "trial" }, 0);
-    return { ok: false, reason: "no_access", entitlement: { ...empty, active: false, state: "trial_expired" } };
+    return { ok: false, charged: false, reason: "no_access", entitlement: { ...empty, active: false, state: "trial_expired" } };
   }
   return meterNewQuestion(q, row, message);
 }

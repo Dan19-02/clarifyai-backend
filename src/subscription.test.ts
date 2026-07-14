@@ -115,15 +115,18 @@ async function makeUser(q: any, email: string) {
   for (let i = 1; i <= 10; i++) {
     const m = await meterNewQuestion(q, row, `question number ${i}`);
     assert(m.ok, `question ${i}/10 allowed (remaining ${m.entitlement.remaining})`);
+    assert(m.charged, `question ${i}/10 reports charged=true (a real credit was spent)`);
   }
   const blocked = await meterNewQuestion(q, row, "question number 11");
   assert(!blocked.ok && blocked.reason === "quota", "question 11 blocked: daily trial quota is 10, never more");
+  assert(!blocked.charged, "a quota-blocked ask reports charged=false (nothing to refund)");
   assert(paywallMessage(blocked.entitlement, "quota").includes("10 free questions"), "quota paywall message mentions the 10-a-day trial");
 
   // ---- Paired retry (stream -> /chat fallback) doesn't double-charge ----
   const before = await getUsage(q, row.id, `d:${istDateKey()}`);
   const retry = await meterNewQuestion(q, row, "question number 10"); // identical text, just charged
   assert(retry.ok, "identical paired retry passes through");
+  assert(!retry.charged, "paired retry reports charged=false, so a disconnect refund never gives back a credit it did not spend");
   assert((await getUsage(q, row.id, `d:${istDateKey()}`)) === before, "paired retry does not spend a second credit");
 
   // ---- Trial expiry: after the free week, access ends ----

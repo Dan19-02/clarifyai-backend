@@ -705,14 +705,26 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
     const isNewQuestion = await decideIsNewQuestion({ history, message, deep, hasImages });
     // When a metered question dies before an answer is produced, the credit
     // goes back: a student must never pay for an answer that never arrived.
-    // (Also covers the stream->/chat paired retry: the retry passes the meter
-    // free, and a refund here returns the credit its stream attempt spent.)
+    // "Dies" now includes the student leaving (tab refresh / navigation): the
+    // req "close" below runs this, and finish() flips refundOnFailure off the
+    // moment an answer exists, so a disconnect AFTER the answer (already cached,
+    // recoverable) is a no-op. Also covers the stream->/chat paired retry: the
+    // retry passes the meter free (charged=false) so refundOnFailure stays off.
     refundCharge = async () => {
       if (!refundOnFailure) return;
       refundOnFailure = false;
       await safe(() => refundNewQuestionByUserId(pool, uid, message || ""));
-      console.log("[CHAT] refunded 1 credit (generation failed before an answer)");
+      console.log("[CHAT] refunded 1 credit (no answer reached the student)");
     };
+    // res "close" fires on both a normal finish and a premature client
+    // disconnect. writableFinished is true only when a full response was
+    // actually sent (an answer, a cache hit, a paywall, or a handled error), so
+    // refund only when the connection dropped before any of those reached the
+    // student. refundCharge is itself a no-op unless a credit is outstanding.
+    res.on("close", () => {
+      if (res.writableFinished) return;
+      void refundCharge();
+    });
     if (isNewQuestion) {
       const meter = await meterNewQuestionByUserId(pool, uid, message || "");
       if (!meter.ok) {
@@ -723,7 +735,9 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
           subscription: meter.entitlement,
         });
       }
-      refundOnFailure = true;
+      // Only a real charge arms the refund; a dedup paired-retry passthrough
+      // (charged=false) used a credit spent by its stream attempt, not here.
+      refundOnFailure = meter.charged;
     }
 
     // Serve a cache hit honestly under Deep-check: a hit that never went
@@ -1038,6 +1052,25 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
       return res.end();
     }
 
+    // Refund the credit if the student leaves before the answer is produced
+    // (tab refresh / navigation drops the SSE connection). A student must never
+    // pay for an answer that never arrived. This stays armed only while a credit
+    // is outstanding: it is cleared the instant a complete draft exists (below),
+    // so a disconnect during the examiner pass or after caching is a no-op, and
+    // it is also cleared on the stream->/chat fallback, where the /chat retry
+    // reuses this same charge.
+    let refundOnDisconnect = false;
+    // res "close" fires on both a normal finish and a premature client
+    // disconnect. writableFinished guards the normal-finish and cache-hit cases
+    // (a full response went out); refundOnDisconnect guards against refunding a
+    // free follow-up, a dedup passthrough, or an answer already cached (below).
+    res.on("close", () => {
+      if (res.writableFinished || !refundOnDisconnect) return;
+      refundOnDisconnect = false;
+      void safe(() => refundNewQuestionByUserId(pool, uid, message || ""));
+      console.log(`[CHAT_STREAM] refunded 1 credit (student left before the answer arrived)`);
+    });
+
     // Plan gate (same rule as /chat): a new doubt costs one credit; follow-ups
     // on the current doubt, re-explains, and deep dives are free. Only reached
     // for streamable text; images/search already fell back to /chat above.
@@ -1049,6 +1082,9 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
         console.log(`[CHAT_STREAM] total - ${secs(chatT0)} (blocked ${meter.reason})`);
         return res.end();
       }
+      // Only a real charge arms the refund; a dedup paired-retry passthrough
+      // (charged=false) did not spend a credit here.
+      refundOnDisconnect = meter.charged;
     }
 
     const isQuant = effectiveMode === "thinking";
@@ -1189,16 +1225,24 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
       }
     } catch (e: any) {
       // If chunks already reached the student, the client keeps them visible
-      // and retries silently on /chat.
+      // and retries silently on /chat. That retry reuses this charge (dedup),
+      // so disarm the refund: the credit buys the /chat answer, not a refund.
+      refundOnDisconnect = false;
       console.warn(`[CHAT_STREAM] stream failed (model=${modelName}): ${e?.message || e}`);
       send({ type: "fallback", reason: "stream-failed" });
       console.warn(`[CHAT_STREAM] total - ${secs(chatT0)} (stream failed, client falls back to /chat)`);
       return res.end();
     }
     if (res.destroyed) {
+      // Left mid-stream with only a partial draft: the "close" handler refunds
+      // (refundOnDisconnect is still armed), and nothing was cached to recover.
       console.log(`[CHAT_STREAM] total - ${secs(chatT0)} (client disconnected mid-stream)`);
       return;
     }
+    // A complete draft now exists and is about to be cached: the credit is
+    // honestly consumed, so a disconnect from here on is recoverable (cache) and
+    // must not refund.
+    refundOnDisconnect = false;
 
     // Draft-then-swap: examiner pass on the complete draft, then cache + done.
     // The label strip rides the same swap: the final "done" text replaces
