@@ -52,6 +52,19 @@ Newest at the top. Check items off when done (keep the line, mark it `[x]`).
 - **Fix:** If this becomes a real leak, treat a fresh image mid-thread as a new
   doubt, or add a lightweight vision check to tell a new problem from a re-upload.
 
+### [ ] Preview harness: new-chat doesn't reliably reach the empty state
+- **What:** In `frontend/src/previewMock.ts` (`?preview=1`), clicking "New chat"
+  often keeps the seeded conversation on screen instead of switching to the
+  fresh empty thread, and console logs come through doubled. Dev-only, but it
+  made end-to-end verification of the empty state fiddly.
+- **Why deferred:** It is a dev-tooling quirk, not a production bug; the real
+  app (real backend, no StrictMode double-invoke of the mock) switches fine.
+- **Where:** `frontend/src/previewMock.ts`, and the new-chat / load effects in
+  `frontend/src/App.tsx`.
+- **Fix:** Check whether the preview double-invokes mount (StrictMode vs a real
+  second root), and make `createConversation` + the seeded conversation list
+  cooperate so a new chat lands on an empty thread deterministically.
+
 ### [ ] Stream keeps running after the client leaves
 - **What:** On a mid-stream disconnect the credit is now refunded, but the
   underlying model stream (Kimi / Gemini) keeps being awaited until it yields the
