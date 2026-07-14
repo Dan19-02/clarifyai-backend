@@ -50,6 +50,111 @@ if (!apiKey) {
 // judging found its Hinglish unfit; see scripts/bakeoff-out/ for the trail.
 const NORMAL_MODEL = "gemini-3.5-flash";
 
+// ---- Metering: what counts as a new doubt ----
+// The billing unit is ONE doubt. The pricing page promises every follow-up on
+// the SAME doubt is free ("the fifth still fuzzy is received like the first"),
+// while a NEW doubt costs a credit. The old rule ("first message in the thread
+// is the only charge") leaked badly: a student could ask ten unrelated topics
+// in one chat and pay for one, because every later message carried history and
+// was waved through as a free follow-up. decideIsNewQuestion below is the fix.
+
+// The one-tap "Still fuzzy?" pill sends the STILL_CONFUSED_PROMPT sentinel
+// (defined below, mirroring frontend App.tsx): a re-explain of the SAME doubt,
+// ALWAYS free, so it is short-circuited before the classifier ever runs (a
+// deterministic guarantee, never a probabilistic verdict).
+const DOUBT_CLASSIFIER_SYSTEM =
+  "You are a billing classifier for a tutoring chat. A student is mid-conversation. " +
+  "Decide whether their newest message opens a NEW, separate question, or continues the " +
+  "SAME doubt already under discussion (a clarification, a 'why'/'how', asking for another " +
+  "example or a simpler take, or reacting to the last answer). " +
+  "Reply with exactly one word: NEW or FOLLOWUP. When unsure, reply FOLLOWUP.";
+
+function doubtClassifierPrompt(history: Array<{ role: string; text: string }>, message: string): string {
+  const recent = history
+    .slice(-4)
+    .map((h) => `${h.role === "user" ? "STUDENT" : "TEACHER"}: ${(h.text || "").replace(/\s+/g, " ").slice(0, 500)}`)
+    .join("\n");
+  const newest = (message || "").replace(/\s+/g, " ").slice(0, 500);
+  return `Conversation so far:\n${recent}\n\nStudent's newest message:\n"${newest}"\n\nIs the newest message NEW or FOLLOWUP?`;
+}
+
+/**
+ * Is a typed, mid-thread message a brand-new doubt (charge one credit) rather
+ * than a follow-up on the doubt already under discussion (free)? A small, fast
+ * classification, deliberately biased toward FOLLOWUP: on any error, timeout, or
+ * unconfigured backend it returns false (free), because wrongly charging a real
+ * follow-up breaks the "every follow-up on the same doubt is free" promise (and
+ * the calm-catch-net trust), while an occasional missed charge is a small leak.
+ * Never called for the first message in a thread, deep dives, or "still fuzzy"
+ * re-explains, all handled deterministically in decideIsNewQuestion.
+ */
+async function isNewDoubt(history: Array<{ role: string; text: string }>, message: string): Promise<boolean> {
+  const t0 = Date.now();
+  const parse = (raw: string): boolean => (raw || "").trim().toUpperCase().startsWith("NEW");
+  try {
+    const classify = (async (): Promise<boolean> => {
+      // Prefer Gemini Flash (the speed tier) for this micro-decision on the hot
+      // path; fall back to Kimi when Gemini is unconfigured; free if neither.
+      if (apiKey) {
+        const r = await ai.models.generateContent({
+          model: NORMAL_MODEL,
+          contents: [{ role: "user", parts: [{ text: doubtClassifierPrompt(history, message) }] }],
+          // thinkingBudget 0: a one-word label needs no reasoning, and disabling
+          // it roughly halves the latency (~2s -> ~1.3s) this gate adds before
+          // the answer can start. temperature 0 keeps the verdict stable.
+          config: { temperature: 0, systemInstruction: DOUBT_CLASSIFIER_SYSTEM, thinkingConfig: { thinkingBudget: 0 } },
+        });
+        return parse(r.text || "");
+      }
+      if (kimiIsAnswerBackend) {
+        const out = await kimiGenerate({ system: DOUBT_CLASSIFIER_SYSTEM, message: doubtClassifierPrompt(history, message) });
+        return parse(out.text || "");
+      }
+      return false;
+    })();
+    // A billing gate must never hang the answer: cap the wait and default to
+    // free. 4s comfortably clears the measured ~1.3s warm / ~2.5s cold-start
+    // call, so only a genuinely stalled API defaults to free (a rare, small
+    // leak), never a merely-slow one (which would be a wrong free every time).
+    const timeout = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 4000));
+    const isNew = await Promise.race([classify, timeout]);
+    console.log(`[METER] doubt classifier - ${secs(t0)} -> ${isNew ? "NEW (charge)" : "FOLLOWUP (free)"}`);
+    return isNew;
+  } catch (e: any) {
+    console.warn(`[METER] doubt classifier failed, treating as follow-up (free) - ${secs(t0)}: ${e?.message || e}`);
+    return false;
+  }
+}
+
+/**
+ * The single source of truth for "does this ask cost a credit?", shared by
+ * /chat and /chat/stream so the two routes can never drift apart. Free (per the
+ * pricing promise): deep dives / notebooks, "still fuzzy" re-explains, and any
+ * follow-up that stays on the current doubt. Charged: a genuinely NEW doubt. The
+ * first real message in a thread is always new; a typed message that arrives
+ * mid-thread is charged only when the classifier judges it a different doubt.
+ * An image-only message mid-thread (no text to classify) is treated as a free
+ * follow-up (trust-first): the reported leak is typed topics, and a bare re-upload
+ * of the same problem must not be wrongly charged.
+ */
+export async function decideIsNewQuestion(args: {
+  history: unknown;
+  message: string;
+  deep: boolean;
+  hasImages: boolean;
+}): Promise<boolean> {
+  const { deep, hasImages } = args;
+  const message = args.message || "";
+  const hasText = Boolean(message.trim());
+  if (deep) return false; // deep dives and notebooks are always free
+  if (!hasText && !hasImages) return false; // nothing was actually asked
+  const historyEmpty = !Array.isArray(args.history) || args.history.length === 0;
+  if (historyEmpty) return true; // first ask in a thread is always a new doubt
+  if (hasText && message.trim() === STILL_CONFUSED_PROMPT) return false; // re-explain
+  if (!hasText) return false; // image-only follow-up mid-thread: free (trust-first)
+  return isNewDoubt(args.history as Array<{ role: string; text: string }>, message);
+}
+
 /**
  * Stream deltas from Gemini (generateContentStream). Yields each text delta;
  * grounding sources (if the model chose to search) are collected into the
@@ -592,11 +697,12 @@ aiRouter.post("/chat", requireAuth, async (req: Request, res: Response) => {
     const logTotal = (path: string) => console.log(`[CHAT] total - ${secs(chatT0)} (${path})`);
 
     // ---- Plan gate ----
-    // A NEW question (first in a thread, not a deep dive) costs one credit;
-    // follow-ups, re-explains, and deep dives pass free. A cached hit still
-    // counts, because the student did ask a fresh question and got an answer.
-    const isNewQuestion =
-      (!Array.isArray(history) || history.length === 0) && !deep && (Boolean((message || "").trim()) || hasImages);
+    // A NEW doubt costs one credit; deep dives, "still fuzzy" re-explains, and
+    // follow-ups on the current doubt pass free. A typed message mid-thread is
+    // charged only when it opens a DIFFERENT doubt, so one chat that wanders
+    // across ten topics counts ten (see decideIsNewQuestion). A cached hit still
+    // counts, because the student did ask a fresh doubt and got an answer.
+    const isNewQuestion = await decideIsNewQuestion({ history, message, deep, hasImages });
     // When a metered question dies before an answer is produced, the credit
     // goes back: a student must never pay for an answer that never arrived.
     // (Also covers the stream->/chat paired retry: the retry passes the meter
@@ -932,9 +1038,10 @@ aiRouter.post("/chat/stream", requireAuth, async (req: Request, res: Response) =
       return res.end();
     }
 
-    // Plan gate (same rule as /chat): a new question costs one credit. Only
-    // reached for streamable text; images/search already fell back to /chat above.
-    const isNewQuestion = (!Array.isArray(history) || history.length === 0) && !deep && Boolean((message || "").trim());
+    // Plan gate (same rule as /chat): a new doubt costs one credit; follow-ups
+    // on the current doubt, re-explains, and deep dives are free. Only reached
+    // for streamable text; images/search already fell back to /chat above.
+    const isNewQuestion = await decideIsNewQuestion({ history, message, deep, hasImages: images.length > 0 });
     if (isNewQuestion) {
       const meter = await meterNewQuestionByUserId(pool, uid, message || "");
       if (!meter.ok) {
