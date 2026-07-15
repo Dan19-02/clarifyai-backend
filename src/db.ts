@@ -78,6 +78,10 @@ export async function initDb(): Promise<void> {
       });
       try {
         await candidate.query("SELECT 1");
+        // A dropped idle connection (managed PG reaps them; failovers) emits
+        // 'error' on the pool; with no listener Node treats it as uncaught and
+        // kills the whole process. Log it and let node-postgres reconnect.
+        candidate.on("error", (err) => console.error("[DB] idle client error (non-fatal):", err?.message || err));
         pool = candidate;
         await initSchema(pool);
         dbMode = "postgres";
@@ -105,6 +109,14 @@ export async function initDb(): Promise<void> {
     console.warn(`[DB] Could not reach local Postgres. Falling back to in-memory dev DB.`);
   } else {
     console.warn("[DB] DATABASE_URL not set.");
+  }
+
+  // In production the in-memory fallback would silently vanish all accounts and
+  // payments on the next restart; refuse it. (index.ts already asserts
+  // DATABASE_URL is set before start(); this is the backstop for any init path.)
+  if (process.env.NODE_ENV === "production") {
+    console.error("[DB] FATAL: no reachable DATABASE_URL in production; refusing the in-memory fallback (data would reset on every restart).");
+    process.exit(1);
   }
 
   // Zero-setup in-memory fallback (data resets on restart). DEV ONLY.

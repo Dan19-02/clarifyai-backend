@@ -1528,8 +1528,13 @@ aiRouter.post("/tts", requireAuth, async (req: Request, res: Response) => {
 /** Attach the live voice WebSocket (/api/live) to the HTTP server. */
 export function attachLiveWebSocket(server: http.Server) {
   const wss = new WebSocketServer({ noServer: true });
+  // A WebSocketServer is an EventEmitter; an unhandled 'error' crashes the process.
+  wss.on("error", (err: any) => console.warn("[LIVE] wss error:", err?.message || err));
 
   server.on("upgrade", (request, socket, head) => {
+    // The raw socket can emit 'error' (a client reset mid-handshake); with no
+    // listener that throws and kills the whole server.
+    socket.on("error", (err: any) => console.warn("[LIVE] upgrade socket error:", err?.message || err));
     const url = new URL(request.url || "", `http://${request.headers.host}`);
     if (url.pathname !== "/api/live") {
       socket.destroy();
@@ -1545,6 +1550,22 @@ export function attachLiveWebSocket(server: http.Server) {
 
   wss.on("connection", async (clientWs: WebSocket) => {
     let liveSession: any = null;
+    const closeSession = () => {
+      if (!liveSession) return;
+      try {
+        liveSession.close();
+      } catch {
+        /* ignore */
+      }
+      liveSession = null;
+    };
+    // A ws client is an EventEmitter; an ECONNRESET (a student loses signal
+    // mid-call) emits 'error', and an unhandled 'error' throws and kills the
+    // whole server, dropping every other user. Log and clean up instead.
+    clientWs.on("error", (err: any) => {
+      console.warn("[LIVE] client ws error:", err?.message || err);
+      closeSession();
+    });
 
     clientWs.on("message", async (data: any) => {
       try {
@@ -1588,14 +1609,6 @@ Encourage their thinking and efforts! Keep explanations simple, friendly, and ea
       }
     });
 
-    clientWs.on("close", () => {
-      if (liveSession) {
-        try {
-          liveSession.close();
-        } catch {
-          /* ignore */
-        }
-      }
-    });
+    clientWs.on("close", closeSession);
   });
 }
