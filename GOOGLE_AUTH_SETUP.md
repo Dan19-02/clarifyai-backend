@@ -1,6 +1,6 @@
 # Continue with Google: setup
 
-Clarify.AI uses **Google Identity Services (GIS)** for "Continue with Google".
+ClarifyAi uses **Google Identity Services (GIS)** for "Continue with Google".
 
 How it works:
 
@@ -9,7 +9,7 @@ How it works:
 3. The frontend posts that token to `POST /api/auth/google`.
 4. The backend **verifies the token locally** against your Client ID using Google's
    public keys (`google-auth-library`), then finds or creates the account and
-   returns Clarify.AI's own session JWT, exactly like email/password login.
+   returns ClarifyAi's own session JWT, exactly like email/password login.
 
 The client **secret is not needed** for this flow (only the Client ID is). The
 secret only matters for a server-side authorization-code flow, which we do not use.
@@ -24,7 +24,7 @@ Email/password sign in keeps working. If `GOOGLE_CLIENT_ID` /
 1. Go to <https://console.cloud.google.com/> and pick (or create) a project.
 2. **APIs & Services > OAuth consent screen**
    - User type: **External**.
-   - Fill in app name (Clarify.AI), a support email, and a developer contact email.
+   - Fill in app name (ClarifyAi), a support email, and a developer contact email.
    - Scopes: the defaults (`openid`, `email`, `profile`) are all that is needed.
    - While the app is in **Testing**, add the Google accounts you will test with
      under **Test users**. Publish the app when you are ready for real students.

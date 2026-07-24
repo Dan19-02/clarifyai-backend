@@ -357,7 +357,7 @@ const gradePrompt = (concept: string, check: string, studentAnswer: string) =>
 // ---- Ready-to-Land: server-posed confirmation checks ----------------------
 
 const CONFIRM_QUESTION_SYSTEM =
-  "You are Clarify.AI, a warm, patient teacher for Indian school students (class 6-12). You write exactly ONE short transfer-check question and nothing else: no greeting, no answer, no hints, no options, no labels, no quotes around it.";
+  "You are ClarifyAi, a warm, patient teacher for Indian school students (class 6-12). You write exactly ONE short transfer-check question and nothing else: no greeting, no answer, no hints, no options, no labels, no quotes around it.";
 
 const confirmQuestionPrompt = (concept: string, grade: string, board: string, language: string) =>
   `A student understood "${concept}" yesterday and is back to confirm it stuck. Write ONE fresh transfer-check question on "${concept}" for a ${grade} ${board} student.\n` +

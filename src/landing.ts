@@ -1,5 +1,5 @@
 /**
- * The Landing Signal: how Clarify.AI tells whether a concept has LANDED for a
+ * The Landing Signal: how ClarifyAi tells whether a concept has LANDED for a
  * student, from what they do after an answer, without ever falsely claiming
  * "you understood this".
  *

@@ -159,7 +159,7 @@ ${text.slice(0, 1500)}`;
 
 /** The Clarify notes writer prompt: one marks-style revision sheet per chapter. */
 function notesSystemInstruction(profile: { board?: string; grade?: string; language?: string }): string {
-  return `You are Clarify.AI, writing a PRE-EXAM REVISION SHEET for an Indian student (board: ${profile.board || "CBSE"}, level: ${profile.grade || "school"}, language preference: ${profile.language || "English"}).
+  return `You are ClarifyAi, writing a PRE-EXAM REVISION SHEET for an Indian student (board: ${profile.board || "CBSE"}, level: ${profile.grade || "school"}, language preference: ${profile.language || "English"}).
 
 You will receive the exact lines the student personally saved from past answers because those lines made the concept click for them. Turn them into ONE tight, structured revision sheet they can read the night before the exam.
 

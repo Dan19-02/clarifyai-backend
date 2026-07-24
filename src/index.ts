@@ -136,7 +136,7 @@ async function start() {
   await initDb();
 
   server.listen(PORT, () => {
-    console.log(`Clarify.AI backend running on http://localhost:${PORT}`);
+    console.log(`ClarifyAi backend running on http://localhost:${PORT}`);
   });
 
   ingestKnowledge().catch((e) =>

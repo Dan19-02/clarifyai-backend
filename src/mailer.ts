@@ -16,7 +16,7 @@
  */
 const RESEND_API_KEY = process.env.RESEND_API_KEY || "";
 const RESEND_ENDPOINT = process.env.MAIL_API_URL || "https://api.resend.com/emails";
-const MAIL_FROM = process.env.MAIL_FROM || "Clarify.AI <no-reply@clarifyai.in>";
+const MAIL_FROM = process.env.MAIL_FROM || "ClarifyAi <no-reply@clarifyai.in>";
 const SUPPORT_EMAIL = "support@clarifyai.in";
 const IS_PROD = process.env.NODE_ENV === "production";
 
@@ -105,26 +105,26 @@ const shell = (heading: string, lines: string[], code?: string) => {
 
 export function sendVerifyCode(to: string, code: string, ttlMin: number): Promise<boolean> {
   const lines = [
-    "Welcome to Clarify.AI! Enter this code to verify your email. 🌱",
+    "Welcome to ClarifyAi! Enter this code to verify your email. 🌱",
     "क्लैरिफ़ाई में आपका स्वागत है! अपना ईमेल वेरिफ़ाई करने के लिए यह कोड डालें।",
     `This code expires in ${ttlMin} minutes. / यह कोड ${ttlMin} मिनट में समाप्त हो जाएगा।`,
     "If you didn't create this account, you can ignore this email. / अगर आपने यह अकाउंट नहीं बनाया, तो इस ईमेल को अनदेखा करें।",
   ];
   return sendEmail(
-    { to, subject: `${code} is your Clarify.AI verification code`, html: shell("Verify your email", lines, code), text: `Your Clarify.AI verification code is ${code}. It expires in ${ttlMin} minutes. If you didn't create this account, ignore this email.` },
+    { to, subject: `${code} is your ClarifyAi verification code`, html: shell("Verify your email", lines, code), text: `Your ClarifyAi verification code is ${code}. It expires in ${ttlMin} minutes. If you didn't create this account, ignore this email.` },
     code
   );
 }
 
 export function sendResetCode(to: string, code: string, ttlMin: number): Promise<boolean> {
   const lines = [
-    "Enter this code to reset your Clarify.AI password. 🌱",
+    "Enter this code to reset your ClarifyAi password. 🌱",
     "अपना क्लैरिफ़ाई पासवर्ड रीसेट करने के लिए यह कोड डालें।",
     `This code expires in ${ttlMin} minutes. / यह कोड ${ttlMin} मिनट में समाप्त हो जाएगा।`,
     "If you didn't ask to reset your password, ignore this email — your account is safe. / अगर आपने पासवर्ड रीसेट नहीं माँगा, तो इसे अनदेखा करें — आपका अकाउंट सुरक्षित है।",
   ];
   return sendEmail(
-    { to, subject: `${code} is your Clarify.AI password reset code`, html: shell("Reset your password", lines, code), text: `Your Clarify.AI password reset code is ${code}. It expires in ${ttlMin} minutes. If you didn't request this, ignore this email.` },
+    { to, subject: `${code} is your ClarifyAi password reset code`, html: shell("Reset your password", lines, code), text: `Your ClarifyAi password reset code is ${code}. It expires in ${ttlMin} minutes. If you didn't request this, ignore this email.` },
     code
   );
 }
@@ -133,9 +133,9 @@ export function sendResetCode(to: string, code: string, ttlMin: number): Promise
  *  reset). Keeps the endpoint enumeration-safe while steering the real owner. */
 export function sendGoogleOnlyNotice(to: string): Promise<boolean> {
   const lines = [
-    "You asked to reset your Clarify.AI password, but this account signs in with Google — there's no password to reset.",
+    "You asked to reset your ClarifyAi password, but this account signs in with Google — there's no password to reset.",
     "आप Google से साइन इन करते हैं, इसलिए रीसेट करने के लिए कोई पासवर्ड नहीं है।",
     "Just tap \"Continue with Google\" on the sign-in screen. / साइन-इन स्क्रीन पर \"Continue with Google\" दबाएँ।",
   ];
-  return sendEmail({ to, subject: "About your Clarify.AI sign-in", html: shell("Use Continue with Google", lines), text: "This account signs in with Google — there is no password to reset. Use Continue with Google on the sign-in screen." });
+  return sendEmail({ to, subject: "About your ClarifyAi sign-in", html: shell("Use Continue with Google", lines), text: "This account signs in with Google — there is no password to reset. Use Continue with Google on the sign-in screen." });
 }
