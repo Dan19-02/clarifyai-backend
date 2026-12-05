@@ -470,7 +470,14 @@ export function attachLiveWebSocket(server: http.Server) {
   const wss = new WebSocketServer({ noServer: true });
 
   server.on("upgrade", (request, socket, head) => {
-    const url = new URL(request.url || "", `http://${request.headers.host}`);
+    let url: URL;
+    try {
+      url = new URL(request.url || "", `http://${request.headers.host || "localhost"}`);
+    } catch {
+      // A malformed Host header used to throw here and crash the server.
+      socket.destroy();
+      return;
+    }
     if (url.pathname !== "/api/live") {
       socket.destroy();
       return;
@@ -485,6 +492,10 @@ export function attachLiveWebSocket(server: http.Server) {
 
   wss.on("connection", async (clientWs: WebSocket) => {
     let liveSession: any = null;
+
+    clientWs.on("error", (err: Error) => {
+      console.warn("[Live] Client socket error:", err.message);
+    });
 
     clientWs.on("message", async (data: any) => {
       try {
