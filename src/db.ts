@@ -30,6 +30,10 @@ export async function initDb(): Promise<void> {
       connectionString: url,
       ssl: process.env.PGSSL === "false" || isLocal ? false : { rejectUnauthorized: false },
     });
+    // Without this, a dropped idle connection (common on Neon/Supabase free tiers) crashes the process.
+    candidate.on("error", (err: Error) => {
+      console.error("[DB] Idle client error:", err.message);
+    });
     try {
       await candidate.query("SELECT 1");
       pool = candidate;
