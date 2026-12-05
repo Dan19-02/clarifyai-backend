@@ -9,6 +9,14 @@ import { authRouter } from "./auth.js";
 import { aiRouter, attachLiveWebSocket } from "./ai.js";
 import { ingestKnowledge } from "./knowledge.js";
 
+// Log stray errors instead of letting one bad request or dropped DB connection kill the whole server.
+process.on("unhandledRejection", (reason) => {
+  console.error("[Process] Unhandled rejection:", reason);
+});
+process.on("uncaughtException", (err) => {
+  console.error("[Process] Uncaught exception:", err);
+});
+
 const app = express();
 app.use(cors({ origin: process.env.CORS_ORIGIN || "*" }));
 app.use(express.json({ limit: "50mb" }));
